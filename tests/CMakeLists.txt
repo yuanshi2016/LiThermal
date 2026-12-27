@@ -1,11 +1,63 @@
 cmake_minimum_required(VERSION 3.12)
-project(LiThermalP0 LANGUAGES C CXX)
+project(LiThermalTests LANGUAGES C CXX)
 enable_testing()
-add_executable(p0_tests p0.cpp ../src/videoCodec.cpp ../src/videoPlayer.cpp
-    ../src/temperature.cpp ../src/cJSON.c ../src/cameraWorker.cpp ../src/utils/mediaFile.cpp)
-target_include_directories(p0_tests PRIVATE ../include)
-target_compile_features(p0_tests PRIVATE cxx_std_14)
-target_compile_options(p0_tests PRIVATE -Werror=return-type -UNDEBUG)
-target_link_libraries(p0_tests PRIVATE avformat avcodec avutil swscale pthread m)
-add_test(NAME p0 COMMAND p0_tests)
-set_tests_properties(p0 PROPERTIES TIMEOUT 45)
+
+function(add_thermal_test name timeout)
+    add_executable(${name}_tests ${ARGN})
+    target_include_directories(${name}_tests PRIVATE ../include)
+    target_compile_features(${name}_tests PRIVATE cxx_std_14)
+    target_compile_options(${name}_tests PRIVATE -Werror=return-type -UNDEBUG)
+    target_link_libraries(${name}_tests PRIVATE pthread m)
+    add_test(NAME ${name} COMMAND ${name}_tests)
+    set_tests_properties(${name} PROPERTIES TIMEOUT ${timeout})
+endfunction()
+
+set(video_sources ../src/videoCodec.cpp ../src/videoPlayer.cpp
+    ../src/videoRecorder.cpp ../src/recordingFile.cpp)
+set(temperature_sources ../src/temperature.cpp ../src/cJSON.c)
+set(ffmpeg_libs avformat avcodec avutil swscale)
+add_thermal_test(p0 60 p0.cpp ${video_sources} ${temperature_sources}
+    ../src/cameraWorker.cpp ../src/utils/mediaFile.cpp)
+target_link_libraries(p0_tests PRIVATE ${ffmpeg_libs})
+add_thermal_test(recording 40 recording.cpp ${video_sources} ${temperature_sources})
+target_link_libraries(recording_tests PRIVATE ${ffmpeg_libs})
+add_thermal_test(chroma 25 chroma.cpp ../src/videoCodec.cpp)
+target_compile_definitions(chroma_tests PRIVATE TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+target_link_libraries(chroma_tests PRIVATE ${ffmpeg_libs})
+add_thermal_test(camera_http 35 cameraHttp.cpp ../src/cameraUtils.cpp
+    ../src/cameraWorker.cpp ${temperature_sources} ../src/utils/mediaFile.cpp)
+add_thermal_test(camera 25 cameraWorker.cpp ../src/cameraWorker.cpp ${temperature_sources})
+add_thermal_test(gallery 90 gallery.cpp ../src/utils/filenameAllocator.cpp)
+add_thermal_test(battery 25 ui_battery.cpp)
+add_thermal_test(display_driver 10 display_driver.c)
+target_include_directories(display_driver_tests PRIVATE ../libs)
+add_thermal_test(camera_config 15 cameraConfig.cpp ../src/cameraConfig.cpp)
+
+option(LITHERMAL_UI_TESTS "Run LVGL on a memory display with rlottie" OFF)
+if(LITHERMAL_UI_TESTS)
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+    set(LV_CONF_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../include/lv_conf.h")
+    add_subdirectory(../libs/lvgl lvgl EXCLUDE_FROM_ALL)
+    target_include_directories(lvgl PRIVATE ../rlottie_inc)
+
+    function(add_ui_test name)
+        add_thermal_test(${name} 120 ${ARGN} ../src/animations.cpp)
+        target_include_directories(${name}_tests PRIVATE ../libs ../rlottie_inc)
+        target_link_libraries(${name}_tests PRIVATE lvgl rlottie ${ffmpeg_libs})
+    endfunction()
+
+    add_ui_test(gallery_ui gallery_ui.cpp ../src/videoCodec.cpp ../src/utils/filenameAllocator.cpp
+        ../src/imgs/clapperboard.c ../src/fonts/ui_font_ali24.c ../src/customtick.c)
+    add_ui_test(menu_focus menu_focus.cpp
+        ../src/ui/button_2.cpp ../src/ui/menu/basic.cpp ../src/ui/menu/system.cpp
+        ../src/videoCodec.cpp ../src/utils/filenameAllocator.cpp
+        ../src/imgs/clapperboard.c ../src/fonts/ui_font_ali24.c
+        ../src/fonts/ui_font_chinese16.c ../src/fonts/ui_font_fontawesome24.c)
+    add_ui_test(overlays ui_overlays.cpp ../src/boot_wait.cpp ../src/cameraConfig.cpp
+        ../src/ui/crosshairs.cpp ../src/ui/batteryCard.cpp ../src/imgs/bootlogo_full.c
+        ../src/imgs/bolt.c ../src/fonts/crosshairs.c)
+    add_ui_test(preview preview_ui.cpp ${video_sources} ${temperature_sources}
+        ../src/cameraWorker.cpp ../src/cameraConfig.cpp ../src/utils/mediaFile.cpp
+        ../src/ui/camera.cpp ../src/ui/graph.cpp ../src/ui/crosshairs.cpp
+        ../src/fonts/crosshairs.c ../src/customtick.c)
+endif()

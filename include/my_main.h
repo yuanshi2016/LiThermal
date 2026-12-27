@@ -1,7 +1,6 @@
 #pragma once
 // 参数配置
-#define VIDEO_STREAM_URL "rtsp://admin:Ab123456@192.168.64.64"
-#define GALLERY_PATH "/mnt/UDISK/DCIM" // 如需修改存储位置，需同时修改 lv_conf.h: LV_FS_STDIO_PATH
+#define GALLERY_PATH "/mnt/UDISK/DCIM"
 // 注意：图像命名格式固定为：CAP+5位数字.[jpeg/mjpeg]
 #define SETTINGS_PATH "/mnt/UDISK/settings.dat"
 // 系统头文件
@@ -43,10 +42,10 @@ extern TemperatureSample uiTemperature; // Only the LVGL thread reads or writes 
 
 // 等待动画
 void waitboot_scr_load(lv_obj_t *parent);
+void waitboot_on_frame();
 
 // 电源管理相关
-int16_t PowerManager_getBatteryVoltage();
-bool PowerManager_isCharging();
+bool PowerManager_getBattery(int16_t &millivolts, bool &charging);
 void PowerManager_init();
 void PowerManager_stop();
 void PowerManager_watchBattery(bool enable);

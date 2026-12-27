@@ -146,6 +146,7 @@ void menu_basic_show()
 
 void menu_basic_hide()
 {
+    HAL::releaseMenuFocus();
     mycardMenuBasic.del();
     cameraWorker.requestSettingsSave(globalSettings);
 }

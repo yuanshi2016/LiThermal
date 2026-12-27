@@ -1,5 +1,5 @@
 #include "videoPlayer.h"
-#include "cameraUtils.h"
+#include "runtimeStats.h"
 #include <unistd.h>
 #include <algorithm>
 
@@ -10,6 +10,7 @@ void VideoPlayer::start(const std::string &url)
     if (worker.joinable() || stopping)
         return;
     avformat_network_init();
+    recorder.start();
     worker = std::thread(&VideoPlayer::run, this, url);
 }
 
@@ -18,7 +19,7 @@ bool VideoPlayer::stop()
     stopping = true;
     if (worker.joinable())
         worker.join();
-    return record != RecordState::Error;
+    return recorder.shutdown();
 }
 
 VideoStatus VideoPlayer::poll()
@@ -27,115 +28,111 @@ VideoStatus VideoPlayer::poll()
     const uint8_t *pixels = nullptr;
     if (pending)
     {
-        pixels = buffers[back];
-        back ^= 1;
+        std::swap(front, ready);
+        pixels = buffers[front];
         pending = false;
     }
-    return {session, record, pixels};
+    RecordState stoppingError;
+    const auto recording = recorder.poll(&stoppingError);
+    return {session, recording, pixels, frameMs, continuousSinceMs, stoppingError};
 }
 
 bool VideoPlayer::startRecording(const char *base)
 {
     std::lock_guard<std::mutex> lock(mutex);
-    if (stopping || !session || !base || record == RecordState::Starting ||
-        record == RecordState::Recording || record == RecordState::Stopping)
-        return false;
-    requestedPath = base;
-    record = RecordState::Starting;
-    return true;
+    return !stopping && session && monotonicMs() - frameMs < PreviewTimeoutMs &&
+           recorder.requestStart(base);
 }
 
 void VideoPlayer::stopRecording()
 {
-    std::lock_guard<std::mutex> lock(mutex);
-    if (record == RecordState::Starting || record == RecordState::Recording)
-        record = RecordState::Stopping;
-}
-
-// Called only by the decoder, once per decoded packet. No disk I/O under the UI handoff mutex.
-void VideoPlayer::handleRecording(VideoCodec &codec)
-{
-    RecordState command;
-    std::string path;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        command = record;
-        if (command == RecordState::Starting)
-            path = requestedPath;
-    }
-    RecordState result;
-    if (command == RecordState::Starting)
-        result = codec.startRecording(path) ? RecordState::Recording : RecordState::Error;
-    else if (command == RecordState::Stopping)
-        result = !codec.recording() ? RecordState::Idle :
-                 (codec.finishRecording() ? RecordState::Saved : RecordState::Error);
-    else if (command == RecordState::Recording && !codec.writePacket())
-    {
-        codec.finishRecording();
-        result = RecordState::Error;
-    }
-    else
-        return;
-    std::lock_guard<std::mutex> lock(mutex);
-    // A stop queued during open must survive the first write.
-    if (record == command || result == RecordState::Error)
-        record = result;
-}
-
-void VideoPlayer::endSession(VideoCodec &codec)
-{
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        session = 0;
-        pending = false;
-    }
-    const bool active = codec.recording();
-    const bool saved = codec.finishRecording();
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (active)
-            record = !saved ? RecordState::Error :
-                     (stopping || record == RecordState::Stopping ? RecordState::Saved : RecordState::Interrupted);
-        else if (record == RecordState::Starting)
-            record = RecordState::Error;
-        else if (record == RecordState::Stopping)
-            record = RecordState::Idle;
-    }
-    codec.closeInput();
+    // No dependency on a future network packet to close an active recording.
+    recorder.requestStop();
 }
 
 void VideoPlayer::run(const std::string &url)
 {
     VideoCodec codec(stopping);
+    const uint64_t start = monotonicMs();
+    const bool stats = runtimeStatsEnabled();
+    bool linkReady = false;
     int retryMs = 500;
+    unsigned attempts = 0;
     while (!stopping)
     {
-        if (cameraUtils.checkCameraConnection() && cameraUtils.setCameraIP() &&
-            codec.open(url.c_str()))
+        const uint64_t attempt = monotonicMs();
+        const bool cameraReady = cameraUtils.checkCameraConnection() && cameraUtils.setCameraIP();
+        if (cameraReady != linkReady)
+            traceEvent(cameraReady ? "usb0 configured" : "usb0 unavailable");
+        linkReady = cameraReady;
+        if (cameraReady && codec.open(url.c_str()))
         {
-            while (!stopping && codec.readFrame())
+            uint64_t lastLog = monotonicMs();
+            bool first = true;
+            unsigned decoded = 0, replaced = 0;
+            while (!stopping)
             {
+                const uint64_t beforeRead = monotonicMs();
+                if (!codec.readFrame())
+                    break;
+                const uint64_t received = monotonicMs();
+                if (!codec.convert(buffers[writing], sizeof(buffers[writing])))
+                    break;
+                ++decoded;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    if (!codec.convert(buffers[back], sizeof(buffers[back])))
-                        break;
                     if (!session)
                     {
                         if (++generation == 0)
                             ++generation;
                         session = generation;
+                        continuousSinceMs = received;
                     }
+                    else if (received - frameMs >= PreviewTimeoutMs)
+                        continuousSinceMs = received;
+                    frameMs = received;
+                    if (pending)
+                        ++replaced;
+                    std::swap(writing, ready);
                     pending = true;
                 }
+                recorder.submit(codec);
                 retryMs = 500;
-                handleRecording(codec);
-                usleep(20000);
+                attempts = 0;
+                if (first)
+                {
+                    fprintf(stderr, "Video %u: first frame after %llu ms (attempt %llu ms)\n",
+                            generation, static_cast<unsigned long long>(received - start),
+                            static_cast<unsigned long long>(received - attempt));
+                    first = false;
+                }
+                if (stats && received - lastLog >= 5000)
+                {
+                    fprintf(stderr, "Video %u: %u decoded, %u unshown in %llu ms\n",
+                            generation, decoded, replaced, static_cast<unsigned long long>(received - lastLog));
+                    decoded = replaced = 0;
+                    lastLog = received;
+                }
+                // RTSP normally paces itself. Yield only for a burst of already
+                // buffered frames, giving the UI time to run without a fixed 20 ms tax.
+                const uint64_t elapsed = monotonicMs() - beforeRead;
+                if (elapsed < 10)
+                    usleep((10 - elapsed) * 1000);
             }
         }
-        endSession(codec);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            session = 0;
+            frameMs = continuousSinceMs = 0;
+            pending = false;
+            if (!stopping)
+                recorder.requestStop(true);
+        }
+        codec.closeInput();
         if (stopping)
             break;
-        fprintf(stderr, "Video unavailable, retrying in %d ms\n", retryMs);
+        if (++attempts <= 3 || attempts % 30 == 0)
+            fprintf(stderr, "Video unavailable, retrying in %d ms\n", retryMs);
         for (int ms = 0; !stopping && ms < retryMs; ms += 25)
             usleep(25000);
         retryMs = std::min(2000, retryMs * 2);

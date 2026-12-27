@@ -53,7 +53,8 @@ static struct fb_var_screeninfo vinfo;
 static struct fb_fix_screeninfo finfo;
 static char *fbp = 0;
 static long int screensize = 0;
-static int fbfd = 0;
+static int fbfd = -1;
+static void *fb_mapping;
 static uint32_t fbp_w;
 static uint32_t fbp_h;
 static uint32_t fbp_line_length;
@@ -91,24 +92,38 @@ static struct sunxifb_info sinfo;
 /**********************
  *   GLOBAL FUNCTIONS
  **********************/
-void sunxifb_init(uint32_t rotated) {
+bool sunxifb_init(uint32_t rotated) {
     // Open the file for reading and writing
     fbfd = open(SUNXIFB_PATH, O_RDWR);
     if (fbfd == -1) {
         perror("Error: cannot open framebuffer device");
-        return;
+        return false;
     }
 
     // Get fixed screen information
     if (ioctl(fbfd, FBIOGET_FSCREENINFO, &finfo) == -1) {
         perror("Error reading fixed information");
-        return;
+        return false;
     }
 
     // Get variable screen information
     if (ioctl(fbfd, FBIOGET_VSCREENINFO, &vinfo) == -1) {
         perror("Error reading variable information");
-        return;
+        return false;
+    }
+
+    // The flush path copies LVGL pixels verbatim, with no color conversion.
+    // A packed 24-bit framebuffer cannot accept a row of 32-bit pixels.
+    if (vinfo.bits_per_pixel != sizeof(lv_color_t) * 8 ||
+        finfo.line_length % sizeof(lv_color_t) != 0) {
+        fprintf(stderr, "Framebuffer and LVGL pixel formats differ\n");
+        return false;
+    }
+    if (!vinfo.xres || !vinfo.yres || !finfo.line_length ||
+        finfo.line_length > finfo.smem_len / vinfo.yres ||
+        (uint64_t)vinfo.xres * vinfo.bits_per_pixel > (uint64_t)finfo.line_length * 8) {
+        fprintf(stderr, "Invalid framebuffer dimensions\n");
+        return false;
     }
 
 #if defined(USE_SUNXIFB_DOUBLE_BUFFER) && defined(USE_SUNXIFB_CACHE)
@@ -127,9 +142,10 @@ void sunxifb_init(uint32_t rotated) {
             0);
     if ((intptr_t) fbp == -1) {
         perror("Error: failed to map framebuffer device to memory");
-        return;
+        return false;
     }
 
+    fb_mapping = fbp;
     printf("wh=%dx%d, vwh=%dx%d, bpp=%d, rotated=%d\n", vinfo.xres, vinfo.yres,
             vinfo.xres_virtual, vinfo.yres_virtual, vinfo.bits_per_pixel,
             rotated);
@@ -157,9 +173,8 @@ void sunxifb_init(uint32_t rotated) {
 #ifdef USE_SUNXIFB_G2D
         printf("Turn on 2d hardware acceleration.\n");
 
-        sunxifb_g2d_init(vinfo.bits_per_pixel);
-
-        sunxifb_mem_init();
+        if (!sunxifb_g2d_init(vinfo.bits_per_pixel) || !sunxifb_mem_init())
+            return false;
 
 #ifdef USE_SUNXIFB_G2D_ROTATE
         printf("Turn on 2d hardware acceleration rotate.\n");
@@ -167,12 +182,17 @@ void sunxifb_init(uint32_t rotated) {
         sinfo.rotatefbp = sunxifb_mem_alloc(finfo.line_length * vinfo.yres, "sunxifb_rotate");
         if (sinfo.rotatefbp == NULL) {
             perror("Error: cannot malloc rotate buffer");
-            return;
+            return false;
         }
 
         fbp = sinfo.rotatefbp;
         sinfo.rotatefbp_phy = (uintptr_t) sunxifb_mem_get_phyaddr(
                 sinfo.rotatefbp);
+
+        if (!sinfo.rotatefbp_phy) {
+            fprintf(stderr, "Cannot map rotation buffer for G2D\n");
+            return false;
+        }
 
         switch (rotated) {
         case LV_DISP_ROT_90:
@@ -208,9 +228,12 @@ void sunxifb_init(uint32_t rotated) {
 #else
     memset(fbp, 0, screensize);
 #endif /* USE_SUNXIFB_DOUBLE_BUFFER */
+    return true;
 }
 
 void sunxifb_exit(void) {
+    if (fbfd < 0)
+        return;
 #ifdef USE_SUNXIFB_DOUBLE_BUFFER
 #ifdef USE_SUNXIFB_CACHE
     uintptr_t args[2] = { 0, 0 };
@@ -223,12 +246,19 @@ void sunxifb_exit(void) {
     sunxifb_g2d_deinit();
 
 #ifdef USE_SUNXIFB_G2D_ROTATE
-    sunxifb_mem_free((void **) &sinfo.rotatefbp, "sunxifb_rotate");
+    if (sinfo.rotatefbp)
+        sunxifb_mem_free((void **) &sinfo.rotatefbp, "sunxifb_rotate");
 #endif /* USE_SUNXIFB_G2D_ROTATE */
     sunxifb_mem_deinit();
 #endif /* USE_SUNXIFB_G2D */
 #endif /* USE_SUNXIFB_DOUBLE_BUFFER */
+    if (fb_mapping) {
+        munmap(fb_mapping, screensize);
+        fb_mapping = NULL;
+    }
     close(fbfd);
+    fbfd = -1;
+    fbp = NULL;
 }
 
 /**
@@ -470,7 +500,8 @@ int sunxifb_set_dbuf_en(lv_disp_drv_t *drv, bool dbuf_en) {
         return -1;
     }
 
-    munmap(sinfo.screenfbp[0], finfo.line_length * vinfo.yres);
+    munmap(fb_mapping, screensize);
+    fb_mapping = NULL;
 
     // Re mmap the device to memory, settings will be effective
     fbp = (char*) mmap(0, screensize, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd,
@@ -480,6 +511,7 @@ int sunxifb_set_dbuf_en(lv_disp_drv_t *drv, bool dbuf_en) {
         return -1;
     }
 
+    fb_mapping = fbp;
     sinfo.screenfbp[0] = fbp;
     sinfo.screenfbp[1] = fbp + finfo.line_length * vinfo.yres;
 #endif /* USE_SUNXIFB_CACHE */

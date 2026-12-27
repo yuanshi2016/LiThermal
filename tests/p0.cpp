@@ -2,6 +2,7 @@
 // Mock only the board-facing services. Never configure usb0 or contact a camera.
 #include "cameraWorker.h"
 #include "videoPlayer.h"
+#include "recordingFile.h"
 #include "utils/mediaFile.h"
 #include "utils/tiny_jpeg.h"
 #include <cassert>
@@ -81,6 +82,7 @@ static void temperatureTests()
     worker.start();
     CameraEvents events;
     settingsStorage_t settings{};
+    settings.enableMaxValueDisplay = 1;
     auto poll = [&](unsigned id) { return worker.update(id, true, settings, events); };
     waitFor([&] { return poll(1).state == TemperatureState::Valid; });
     stalled = true;
@@ -115,8 +117,15 @@ static void codecTests()
 {
     std::atomic<bool> stop{false};
     VideoCodec codec(stop);
+    RecordingFile output;
     std::vector<uint8_t> pixels(PreviewBytes + 64, 17);
     const auto jpeg = contents("snapshot.jpeg");
+    assert(!writeCapturePair("snapshot", "raw", jpeg));
+    assert(access("snapshot.raw", F_OK) != 0 && contents("snapshot.jpeg") == jpeg);
+    assert(writeCapturePair("pair", "raw", jpeg));
+    assert(!writeCapturePair("pair", "other", "other"));
+    assert(contents("pair.raw") == "raw" && contents("pair.jpeg") == jpeg);
+    assert(unlink("pair.raw") == 0 && unlink("pair.jpeg") == 0);
     assert(jpeg.size() > 4);
     std::string stream;
     for (int i = 0; i < 30; ++i)
@@ -128,14 +137,14 @@ static void codecTests()
     assert(!codec.convert(pixels.data(), PreviewBytes - 1));
     assert(codec.convert(pixels.data(), PreviewBytes));
     assert(pixels[PreviewBytes] == 17 && pixels[3] == 255);
-    assert(!codec.startRecording("nonexistent/clip"));
-    assert(!codec.startRecording("snapshot")); // Existing cover must survive.
+    assert(!output.open("nonexistent/clip", codec.referenceFrame(true)));
+    assert(!output.open("snapshot", codec.referenceFrame(true))); // Existing cover must survive.
     assert(contents("snapshot.jpeg") == jpeg && access("snapshot.mjpeg", F_OK) != 0);
-    assert(codec.startRecording("clip"));
+    assert(output.open("clip", codec.referenceFrame(true)));
     assert(codec.readFrame());
-    assert(codec.writePacket());
-    assert(codec.finishRecording());
-    assert(!codec.startRecording("clip"));
+    assert(output.write(codec.referenceFrame(false)));
+    assert(output.finish());
+    assert(!output.open("clip", codec.referenceFrame(true)));
     assert(contents("clip.jpeg") == jpeg && contents("clip.mjpeg") == jpeg + jpeg);
     codec.closeInput();
     codec.closeInput();
@@ -146,14 +155,27 @@ static void codecTests()
     for (int i = 0; i < 50; ++i)
     {
         assert(codec.open("input.mjpeg") && codec.readFrame());
-        assert(codec.startRecording("repeat"));
-        codec.closeInput(); // Active recording at disconnect.
+        auto packet = codec.referenceFrame(true);
+        codec.closeInput(); // Even the first packet can outlive its connection.
+        assert(output.open("repeat", std::move(packet)) && output.finish());
         assert(codec.open("repeat.mjpeg"));
         assert(codec.readFrame() && !codec.readFrame());
         codec.closeInput();
         assert(unlink("repeat.jpeg") == 0 && unlink("repeat.mjpeg") == 0);
     }
     puts("PASS 50 open/record/close/replay cycles, no duplicate frame, no overwrite");
+
+    // A host changing the active files should not produce a false "saved".
+    assert(codec.open("input.mjpeg") && codec.readFrame());
+    assert(output.open("shortened", codec.referenceFrame(true)));
+    assert(truncate("shortened.mjpeg", 0) == 0 && !output.finish());
+    assert(unlink("shortened.mjpeg") == 0 && unlink("shortened.jpeg") == 0);
+    assert(output.open("missing-cover", codec.referenceFrame(true)));
+    assert(unlink("missing-cover.jpeg") == 0 && !output.finish());
+    assert(contents("missing-cover.mjpeg") == jpeg);
+    assert(unlink("missing-cover.mjpeg") == 0);
+    codec.closeInput();
+    puts("PASS external truncation and missing cover reported, remaining recording intact");
 
     // Force a filesystem error without filling the disk. Restore this process's soft limit.
     assert(codec.open("input.mjpeg") && codec.readFrame());
@@ -163,9 +185,9 @@ static void codecTests()
     limit.rlim_cur = jpeg.size() + jpeg.size() / 2; // Fail partway through the second frame.
     auto oldHandler = signal(SIGXFSZ, SIG_IGN);
     assert(prlimit(0, RLIMIT_FSIZE, &limit, nullptr) == 0);
-    assert(codec.startRecording("limited"));
-    assert(codec.readFrame() && !codec.writePacket());
-    assert(!codec.finishRecording());
+    assert(output.open("limited", codec.referenceFrame(true)));
+    assert(codec.readFrame() && !output.write(codec.referenceFrame(false)));
+    assert(!output.finish());
     assert(prlimit(0, RLIMIT_FSIZE, &oldLimit, nullptr) == 0);
     signal(SIGXFSZ, oldHandler);
     codec.closeInput();
@@ -250,6 +272,8 @@ static void playerTests()
     VideoStatus status{};
     waitFor([&] { status = player.poll(); return status.session && status.newFrame; });
     const unsigned id = status.session;
+    assert(status.fresh(status.frameMs + PreviewTimeoutMs - 1));
+    assert(!status.fresh(status.frameMs + PreviewTimeoutMs));
     assert(player.startRecording("missing/record"));
     waitFor([&] { return player.poll().recording == RecordState::Error; });
     assert(player.startRecording("manual"));
@@ -266,6 +290,12 @@ static void playerTests()
     assert(player.stop());
     assert(!player.poll().session && player.poll().recording == RecordState::Saved);
     assert(contents("shutdown.mjpeg").size() >= contents("snapshot.jpeg").size());
+    VideoPlayer retry;
+    retry.start("input.mjpeg");
+    waitFor([&] { return retry.poll().session != 0; });
+    assert(retry.startRecording("missing/bad"));
+    waitFor([&] { return retry.poll().recording == RecordState::Error; });
+    assert(retry.stop()); // Previously reported failure is not a new shutdown error.
     puts("PASS start error, manual stop, disconnect, automatic reconnect, shutdown");
 }
 

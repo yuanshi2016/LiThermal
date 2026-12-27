@@ -1,7 +1,8 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
-#define CAMERA_HOST_URL "http://192.168.64.64"
 
 typedef struct temperature_point_t
 {
@@ -38,7 +39,8 @@ typedef struct temperature_point_t
 #define IR_DNR_MODE_CLOSE 0
 #define IR_DNR_MODE_GENERAL 1
 #define IR_DNR_MODE_ADVANCED 2
-enum class TemperatureState { Stale, Frozen, Valid };
+constexpr uint32_t TemperatureFreshMs = 500;
+enum class TemperatureState { Stale, Frozen, Valid, Idle };
 
 struct TemperatureSample
 {
@@ -50,9 +52,10 @@ struct TemperatureSample
 
     TemperatureState status(uint64_t nowMs, uint32_t currentSession) const
     {
-        if (!currentSession || session != currentSession || nowMs - receivedMs >= 500)
+        if (!currentSession || session != currentSession)
             return TemperatureState::Stale;
-        return state;
+        return state == TemperatureState::Idle || nowMs - receivedMs < TemperatureFreshMs ?
+            state : TemperatureState::Stale;
     }
 };
 
@@ -62,8 +65,15 @@ TemperatureSample parseTemperature(const std::string &json);
 class CameraUtils
 {
 public:
+    CameraUtils() = default;
+    // The control worker cancels on shutdown. The save worker keeps the
+    // normal request deadline so an accepted RAW photo can still complete.
+    explicit CameraUtils(const std::atomic<bool> &running) : active(&running) {}
+    CameraUtils(const CameraUtils &) = delete;
+    CameraUtils &operator=(const CameraUtils &) = delete;
     bool checkCameraConnection();
     bool setCameraIP();
+    // Call once on the owning worker before any HTTP requests.
     void initHTTPClient();
     TemperatureSample getTemperature();
     bool setColorPalette(int palette);
@@ -73,6 +83,12 @@ public:
     bool setCenterMeasure(bool en);
     bool calibrateManually();
     bool set4117Cursor(bool min, bool max);
+
+private:
+    class HttpClient;
+    const std::atomic<bool> *active = nullptr;
+    std::shared_ptr<HttpClient> cli;
 };
 
+// Only the stateless usb0 helpers are used on this shared instance.
 extern CameraUtils cameraUtils;

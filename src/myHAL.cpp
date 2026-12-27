@@ -27,6 +27,7 @@ bool global_poweroff_request = false;
 static pthread_t thread_key, thread_encoder;
 static std::atomic<int> encoder_new_move{0};
 static std::atomic<bool> encoder_pressed{false};
+static lv_indev_t *encoderInput;
 static volatile sig_atomic_t exitRequested = 0;
 
 static void signal_exit(int)
@@ -52,9 +53,13 @@ static void *thread_refreshKey(void *)
         {
             if (ev_key.code == KEY_ENTER)
             {
-                encoder_pressed = ev_key.value == 1;
-                if (encoder_pressed)
+                if (ev_key.value == 1)
+                {
                     events[3] = true;
+                    encoder_pressed = true;
+                }
+                else if (ev_key.value == 0)
+                    encoder_pressed = false;
             }
             else if (ev_key.code >= KEY_F1 && ev_key.code <= KEY_F3)
             {
@@ -97,10 +102,29 @@ static void encoder_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
     data->enc_diff = current_mode != MODE_MAINPAGE && current_mode != MODE_GALLERY ? move : 0;
     if (move != 0)
         last_encoder_direction = move > 0 ? 1 : -1;
-    if (encoder_pressed)
-        data->state = LV_INDEV_STATE_PRESSED;
+    const bool down = encoder_pressed;
+    data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    if (!down)
+        return;
+    // A widget handles Enter on release. Do not replay the same press on a
+    // different page if a click (e.g. deleting the last photo) closes it.
+    if (lv_group_get_focused(lv_group_get_default()))
+        events[3] = false;
     else
-        data->state = LV_INDEV_STATE_RELEASED;
+        lv_indev_wait_release(encoderInput);
+}
+
+void HAL::releaseMenuFocus()
+{
+    // The default group belongs to the active menu. Its widgets can remain
+    // on screen for the exit animation, but must stop receiving keys now.
+    if (auto *group = lv_group_get_default())
+    {
+        lv_group_remove_all_objs(group);
+        lv_group_set_editing(group, false);
+    }
+    if (encoder_pressed)
+        lv_indev_wait_release(encoderInput);
 }
 // 初始化输入设备
 static inline void initInputDevices()
@@ -111,10 +135,10 @@ static inline void initInputDevices()
     indev_drv.type = LV_INDEV_TYPE_ENCODER;
     indev_drv.read_cb = encoder_read;
     /*Register the driver in LVGL and save the created input device object*/
-    lv_indev_t *my_indev = lv_indev_drv_register(&indev_drv);
+    encoderInput = lv_indev_drv_register(&indev_drv);
     lv_group_t *group = lv_group_create();
     lv_group_set_default(group);
-    lv_indev_set_group(my_indev, group);
+    lv_indev_set_group(encoderInput, group);
     pthread_create(&thread_key, NULL, thread_refreshKey, NULL);
     pthread_create(&thread_encoder, NULL, thread_refreshEncoder, NULL);
 }
@@ -163,7 +187,12 @@ bool HAL::init()
     uint32_t rotated = LV_DISP_ROT_NONE;
 
     /*Linux frame buffer device init*/
-    sunxifb_init(rotated);
+    if (!sunxifb_init(rotated))
+    {
+        fprintf(stderr, "Display initialization failed\n");
+        sunxifb_exit();
+        return false;
+    }
 
     /*A buffer for LittlevGL to draw the screen's content*/
     static uint32_t width, height;
@@ -210,7 +239,9 @@ void HAL::lv_loop()
 {
     while (!global_poweroff_request && !exitRequested)
     {
-        lv_task_handler();
-        usleep(5000);
+        const uint32_t next = lv_timer_handler();
+        // Wake when LVGL has work, with a 10 ms ceiling for input and shutdown.
+        const uint32_t wait = next == 0 ? 1 : (next > 10 ? 10 : next);
+        usleep(wait * 1000);
     }
 }

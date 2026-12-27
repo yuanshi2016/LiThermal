@@ -1,41 +1,265 @@
 #include "httplib.h"
+#include "cameraConfig.h"
 #include "cameraUtils.h"
 
-httplib::Client cli(CAMERA_HOST_URL);
 CameraUtils cameraUtils;
 
 #include "cJSON.h"
 #include "utils/mediaFile.h"
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
 #include <net/if.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 bool CameraUtils::checkCameraConnection()
 {
-    return if_nametoindex("usb0") != 0;
+    return cameraConfig().valid() && if_nametoindex("usb0") != 0;
 }
 
 bool CameraUtils::setCameraIP()
 {
-    return system("ifconfig usb0 192.168.64.32 up") == 0;
+    const auto &config = cameraConfig();
+    if (!config.valid())
+        return false;
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return false;
+    // Configure only the direct USB link. No shell or variable command line.
+    ifreq req{};
+    std::strcpy(req.ifr_name, "usb0");
+    auto setAddress = [&](unsigned long request, const char *value) {
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        if (inet_pton(AF_INET, value, &address.sin_addr) != 1)
+            return false;
+        std::memcpy(&req.ifr_addr, &address, sizeof(address));
+        return ioctl(fd, request, &req) == 0;
+    };
+    bool ok = setAddress(SIOCSIFADDR, config.usbIp.c_str()) &&
+              setAddress(SIOCSIFNETMASK, "255.255.255.0") &&
+              ioctl(fd, SIOCGIFFLAGS, &req) == 0;
+    if (ok && !(req.ifr_flags & IFF_UP))
+    {
+        req.ifr_flags |= IFF_UP;
+        ok = ioctl(fd, SIOCSIFFLAGS, &req) == 0;
+    }
+    close(fd);
+    return ok;
 }
+
+namespace
+{
+// cpp-httplib's normal read timeout starts over on each read. Use its HTTP
+// codec with a nonblocking IPv4 stream so a trickle of bytes cannot keep a
+// request alive indefinitely. Only the calling worker touches this socket.
+class CameraStream final : public httplib::Stream
+{
+    const std::atomic<bool> *active;
+    const uint64_t deadline;
+    int fd = -1;
+    bool failed = false;
+    size_t remaining = 16 * 1024; // Status line and headers, including CRLF.
+    bool headers = true, statusLine = true;
+    size_t statusBytes = 0;
+    char buffer[4096];
+    size_t begin = 0, end = 0;
+
+    bool wait(short event, uint32_t idleMs) const
+    {
+        const auto until = std::min(deadline, monotonicMs() + idleMs);
+        while (!active || active->load())
+        {
+            const auto now = monotonicMs();
+            if (now >= until)
+                break;
+            pollfd p{fd, event, 0};
+            int ms = static_cast<int>(until - now);
+            const int n = poll(&p, 1, active ? std::min(ms, 25) : ms);
+            if (n > 0)
+                return !(p.revents & POLLNVAL) && good();
+            if (n < 0 && errno != EINTR)
+                break;
+        }
+        return false;
+    }
+
+public:
+    CameraStream(const std::atomic<bool> *active, uint32_t timeoutMs)
+        : active(active), deadline(monotonicMs() + timeoutMs) {}
+    ~CameraStream() override { if (fd >= 0) close(fd); }
+    bool good() const { return !failed && (!active || active->load()) && monotonicMs() < deadline; }
+    bool connectTo(const std::string &ip, int port)
+    {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        if (!good() || inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1)
+            return false;
+        fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0)
+            return false;
+        if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0)
+            return true;
+        if (errno != EINPROGRESS || !wait(POLLOUT, 500))
+            return false;
+        int error = 0;
+        socklen_t length = sizeof(error);
+        return getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0;
+    }
+    void beginBody(size_t limit)
+    {
+        headers = false;
+        remaining = limit + 64 * 1024; // Include chunk framing.
+    }
+    bool is_readable() const override { return begin < end || wait(POLLIN, 1000); }
+    bool is_writable() const override { return wait(POLLOUT, 1000); }
+    int socket() const override { return fd; }
+    void get_remote_ip_and_port(std::string &ip, int &port) const override
+    {
+        httplib::detail::get_remote_ip_and_port(fd, ip, port);
+    }
+    void get_local_ip_and_port(std::string &ip, int &port) const override
+    {
+        httplib::detail::get_local_ip_and_port(fd, ip, port);
+    }
+    ssize_t read(char *dst, size_t size) override
+    {
+        while (begin == end)
+        {
+            if (!is_readable())
+                break;
+            const auto n = recv(fd, buffer, sizeof(buffer), 0);
+            if (n == 0)
+                return 0;
+            if (n < 0)
+            {
+                if (errno == EINTR || errno == EAGAIN)
+                    continue;
+                break;
+            }
+            begin = 0;
+            end = n;
+        }
+        size = std::min(size, end - begin);
+        if (!size || size > remaining)
+        {
+            // httplib treats a read error as EOF on a close-delimited body.
+            failed = true;
+            return -1;
+        }
+        // The bundled HTTP parser's status-line regex recurses per character
+        // on GCC 6. Bound the reason phrase before it reaches the regex, also
+        // when another response follows an interim 100 Continue.
+        for (size_t i = 0; headers && i < size; ++i)
+        {
+            const char c = buffer[begin + i];
+            if (c == '\n')
+            {
+                statusBytes = 0;
+                statusLine = true;
+            }
+            else if (statusLine && statusBytes < 5 && c != "HTTP/"[statusBytes])
+                statusLine = false;
+            else if (statusLine && ++statusBytes > 128)
+            {
+                failed = true;
+                return -1;
+            }
+        }
+        std::memcpy(dst, buffer + begin, size);
+        begin += size;
+        remaining -= size;
+        return size;
+    }
+    ssize_t write(const char *src, size_t size) override
+    {
+        while (is_writable())
+        {
+            const auto n = send(fd, src, size, MSG_NOSIGNAL);
+            if (n > 0)
+                return n;
+            if (n == 0 || (errno != EINTR && errno != EAGAIN))
+                break;
+        }
+        return -1;
+    }
+};
+}
+
+class CameraUtils::HttpClient : private httplib::ClientImpl
+{
+    const std::atomic<bool> *active;
+    using Reply = std::unique_ptr<httplib::Response>;
+    Reply request(const char *path, const std::string &data, const char *type,
+                  uint32_t timeoutMs, size_t limit)
+    {
+        CameraStream stream(active, timeoutMs);
+        if (!stream.connectTo(host(), port()))
+            return {};
+        httplib::Request req;
+        req.method = type ? "PUT" : "GET";
+        req.path = path;
+        req.body = data;
+        if (type)
+            req.set_header("Content-Type", type);
+        req.response_handler = [&](const httplib::Response &headers) {
+            stream.beginBody(limit);
+            return headers.status == 200 && headers.get_header_value_u64("Content-Length") <= limit;
+        };
+        Reply res(new httplib::Response);
+        req.content_receiver = [&](const char *p, size_t n, uint64_t, uint64_t) {
+            if (n > limit - res->body.size())
+                return false;
+            res->body.append(p, n);
+            return true;
+        };
+        auto error = httplib::Error::Success;
+        if (!process_request(stream, req, *res, true, error) || !stream.good() || res->status != 200)
+            return {};
+        return res;
+    }
+public:
+    HttpClient(const httplib::Client &endpoint, const CameraConfig &config,
+               const std::atomic<bool> *active)
+        : ClientImpl(endpoint.host(), endpoint.port()), active(active)
+    {
+        set_basic_auth(config.username, config.password);
+    }
+    Reply Get(const char *path, uint32_t timeoutMs = 1500, size_t limit = 65536)
+    {
+        return request(path, {}, nullptr, timeoutMs, limit);
+    }
+    bool Put(const char *path, const std::string &data, const char *type)
+    {
+        return request(path, data, type, 1500, 65536) != nullptr;
+    }
+};
 
 void CameraUtils::initHTTPClient()
 {
-    cli.set_basic_auth("admin", "Ab123456");
-    cli.set_connection_timeout(0, 500000);
-    cli.set_read_timeout(1, 0);
-    cli.set_write_timeout(1, 0);
+    const auto &config = cameraConfig();
+    if (!config.valid())
+        return;
+    cli = std::make_shared<HttpClient>(httplib::Client(config.httpUrl()), config, active);
 }
 
 TemperatureSample CameraUtils::getTemperature()
 {
+    if (!cli)
+        return {};
     const uint64_t start = monotonicMs();
-    auto res = cli.Get("/ISAPI/Thermal/channels/1/thermometry/1/rulesTemperatureInfo?format=json");
-    if (!res || res->status != 200 || res->body.size() > 65536)
+    auto res = cli->Get("/ISAPI/Thermal/channels/1/thermometry/1/rulesTemperatureInfo?format=json",
+                        TemperatureFreshMs);
+    if (!res)
         return {};
     auto sample = parseTemperature(res->body);
     sample.receivedMs = monotonicMs();
-    if (sample.receivedMs - start >= 500)
+    if (sample.receivedMs - start >= TemperatureFreshMs)
         return {};
     return sample;
 }
@@ -60,17 +284,20 @@ const char *color_palette[] = {
 
 bool CameraUtils::setColorPalette(int palette)
 {
+    if (!cli)
+        return false;
     std::string data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Palettes><mode>";
     if (palette < 0 || palette >= IR_COLOR_PALETTE_MAX)
         palette = IR_COLOR_PALETTE_DEFAULT;
     data += color_palette[palette];
     data += "</mode></Palettes>";
-    auto res = cli.Put("/ISAPI/Image/channels/1/Palettes", data, "application/xml");
-    return res && res->status == 200;
+    return cli->Put("/ISAPI/Image/channels/1/Palettes", data, "application/xml");
 }
 
 void CameraUtils::setDigitalNoiceReduce(int mode, int frameLevel, int interFrameLevel)
 {
+    if (!cli)
+        return;
     std::string data;
     //= "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DigitalNoiseReduction><mode>";
     if (mode < IR_DNR_MODE_CLOSE || mode > IR_DNR_MODE_ADVANCED)
@@ -91,11 +318,13 @@ void CameraUtils::setDigitalNoiceReduce(int mode, int frameLevel, int interFrame
     {
         data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NoiseReduce><mode>advanced</mode><AdvancedMode><FrameNoiseReduceLevel>" + std::to_string(frameLevel) + "</FrameNoiseReduceLevel><InterFrameNoiseReduceLevel>" + std::to_string(interFrameLevel) + "</InterFrameNoiseReduceLevel></AdvancedMode></NoiseReduce>";
     }
-    cli.Put("/ISAPI/Image/channels/1/noiseReduce", data, "application/xml");
+    cli->Put("/ISAPI/Image/channels/1/noiseReduce", data, "application/xml");
 }
 
 void CameraUtils::setDigitalDetailEnhancement(bool en, int level)
 {
+    if (!cli)
+        return;
     std::string data;
     if (level < 0 || level > 100)
         level = 50;
@@ -107,7 +336,7 @@ void CameraUtils::setDigitalDetailEnhancement(bool en, int level)
     {
         data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DDE><mode>close</mode></DDE>";
     }
-    cli.Put("/ISAPI/Image/channels/1/DDE", data, "application/xml");
+    cli->Put("/ISAPI/Image/channels/1/DDE", data, "application/xml");
 }
 
 // Require complete, length-delimited parts; JPEG/RAW bytes may contain arbitrary text.
@@ -160,26 +389,26 @@ static bool splitCapture(const std::string &type, const std::string &body, std::
 
 bool CameraUtils::readJpegWithExtra(const std::string &base)
 {
-    auto res = cli.Get("/ISAPI/Thermal/channels/1/thermometry/jpegPicWithAppendData?format=json");
+    if (!cli || base.empty())
+        return false;
+    auto res = cli->Get("/ISAPI/Thermal/channels/1/thermometry/jpegPicWithAppendData?format=json",
+                        3000, 2 * 1024 * 1024);
     std::string parts[3];
-    if (!res || res->status != 200 || base.empty() ||
+    if (!res ||
         !splitCapture(res->get_header_value("Content-Type"), res->body, parts) ||
         parts[1].size() < 4 || parts[1].compare(0, 2, "\xff\xd8") != 0 ||
         parts[2].size() < 160 * 120 * sizeof(float))
         return false;
-    if (!writeNewFile(base + ".raw", parts[2].data(), parts[2].size()))
-        return false;
-    if (writeNewFile(base + ".jpeg", parts[1].data(), parts[1].size()))
-        return true;
-    unlink((base + ".raw").c_str());
-    return false;
+    return writeCapturePair(base, parts[2], parts[1]);
 }
 
 bool CameraUtils::setCenterMeasure(bool en)
 {
+    if (!cli)
+        return false;
     const char *path = "/ISAPI/Thermal/channels/1/temperatureCorrect?format=json";
-    auto res = cli.Get(path);
-    if (!res || res->status != 200)
+    auto res = cli->Get(path);
+    if (!res)
         return false;
     cJSON *root = cJSON_Parse(res->body.c_str());
     auto *overlay = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "TemperatureCorrect"), "streamOverlay");
@@ -193,15 +422,16 @@ bool CameraUtils::setCenterMeasure(bool en)
     cJSON_Delete(root);
     if (!data)
         return false;
-    auto reply = cli.Put(path, data, "application/json");
+    const bool ok = cli->Put(path, data, "application/json");
     cJSON_free(data);
-    return reply && reply->status == 200;
+    return ok;
 }
 
 bool CameraUtils::calibrateManually()
 {
-    auto res = cli.Put("/ISAPI/Image/channels/1/ManualShutterCorrect", "", "application/xml");
-    return res && res->status == 200;
+    if (!cli)
+        return false;
+    return cli->Put("/ISAPI/Image/channels/1/ManualShutterCorrect", "", "application/xml");
 }
 
 static bool updateFlag(std::string &xml, const std::string &name, bool value)
@@ -219,9 +449,11 @@ static bool updateFlag(std::string &xml, const std::string &name, bool value)
 
 bool CameraUtils::set4117Cursor(bool min, bool max)
 {
+    if (!cli)
+        return false;
     const char *path = "/ISAPI/Thermal/channels/1/thermometry/basicParam";
-    auto res = cli.Get(path);
-    if (!res || res->status != 200)
+    auto res = cli->Get(path);
+    if (!res)
         return false;
     auto &xml = res->body;
     if (!updateFlag(xml, "displayMaxTemperatureEnabled", max) ||
@@ -229,6 +461,5 @@ bool CameraUtils::set4117Cursor(bool min, bool max)
         return false;
     updateFlag(xml, "enabled", true);
     updateFlag(xml, "streamOverlay", true);
-    auto reply = cli.Put(path, xml, "application/x-www-form-urlencoded; charset=UTF-8");
-    return reply && reply->status == 200;
+    return cli->Put(path, xml, "application/x-www-form-urlencoded; charset=UTF-8");
 }

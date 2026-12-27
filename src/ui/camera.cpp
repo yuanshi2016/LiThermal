@@ -1,12 +1,39 @@
 #include "my_main.h"
+#include "cameraConfig.h"
 #include "lottie_rec.h"
+#include "runtimeStats.h"
 
 static_assert(sizeof(lv_color_t) == 4, "The camera preview uses BGRA pixels");
 TemperatureSample uiTemperature;
 static VideoStatus video{};
 static lv_img_dsc_t image{};
-static lv_obj_t *preview, *statusLabel, *noticeLabel, *recDot, *recAnimation;
-static uint64_t noticeUntil;
+static lv_obj_t *preview, *statusLabel, *recDot, *recAnimation;
+
+// A late photo/settings event must not replace a recording failure before
+// the next display refresh. Both messages fit on separate lines.
+struct Notice
+{
+    lv_obj_t *label;
+    uint64_t until;
+
+    void show(const char *text)
+    {
+        lv_label_set_text(label, text);
+        lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(label);
+        until = monotonicMs() + 2000;
+    }
+
+    void expire(uint64_t now)
+    {
+        if (until && now >= until)
+        {
+            until = 0;
+            lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+};
+static Notice notice{}, recordingNotice{};
 
 static lv_obj_t *makeLabel(lv_obj_t *parent, lv_align_t align, int y)
 {
@@ -29,7 +56,8 @@ void camera_ui_init()
     lv_obj_center(preview);
     lv_obj_add_flag(preview, LV_OBJ_FLAG_HIDDEN);
     statusLabel = makeLabel(lv_layer_top(), LV_ALIGN_BOTTOM_MID, -3);
-    noticeLabel = makeLabel(lv_layer_sys(), LV_ALIGN_CENTER, 0);
+    notice.label = makeLabel(lv_layer_sys(), LV_ALIGN_CENTER, 0);
+    recordingNotice.label = makeLabel(lv_layer_sys(), LV_ALIGN_CENTER, -30);
     recDot = lv_obj_create(lv_layer_top());
     lv_obj_set_size(recDot, 9, 9);
     lv_obj_align(recDot, LV_ALIGN_TOP_RIGHT, -8, 8);
@@ -41,10 +69,7 @@ void camera_ui_init()
 
 void camera_notice(const char *text)
 {
-    lv_label_set_text(noticeLabel, text);
-    lv_obj_clear_flag(noticeLabel, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_foreground(noticeLabel);
-    noticeUntil = monotonicMs() + 2000;
+    notice.show(text);
 }
 
 static void flash()
@@ -82,11 +107,14 @@ static void showRecording(RecordState state)
     case RecordState::Saved:
         flash();
         break;
+    case RecordState::BufferFull:
+        recordingNotice.show("REC STOPPED - BUFFER FULL");
+        break;
     case RecordState::Error:
-        camera_notice("REC ERROR");
+        recordingNotice.show("REC ERROR");
         break;
     case RecordState::Interrupted:
-        camera_notice("REC STOPPED - VIDEO LOST");
+        recordingNotice.show("REC STOPPED - VIDEO LOST");
         break;
     default:
         break;
@@ -97,8 +125,13 @@ void camera_ui_update()
 {
     const auto previous = video;
     video = videoPlayer.poll();
-    if (video.newFrame)
+    const uint64_t now = monotonicMs();
+    const bool fresh = video.fresh(now);
+    if (fresh && video.newFrame)
     {
+        if (video.session != previous.session)
+            traceEvent("First preview frame delivered to LVGL");
+        waitboot_on_frame();
         image.data = video.newFrame;
         lv_img_set_src(preview, &image);
         lv_obj_clear_flag(preview, LV_OBJ_FLAG_HIDDEN);
@@ -106,20 +139,27 @@ void camera_ui_update()
             lv_obj_fade_in(preview, 500, 0);
         lv_obj_invalidate(preview);
     }
-    if (!video.session && previous.session)
+    if (!fresh && !lv_obj_has_flag(preview, LV_OBJ_FLAG_HIDDEN))
         lv_obj_add_flag(preview, LV_OBJ_FLAG_HIDDEN);
 
-    if (video.recording != previous.recording)
-        showRecording(video.recording);
-    if (noticeUntil && monotonicMs() >= noticeUntil)
-    {
-        noticeUntil = 0;
-        lv_obj_add_flag(noticeLabel, LV_OBJ_FLAG_HIDDEN);
-    }
+    notice.expire(now);
+    if (video.stoppingError == RecordState::Idle)
+        recordingNotice.expire(now);
 
     const bool live = current_mode == MODE_MAINPAGE || current_mode == MODE_CAMERA_SETTINGS;
     CameraEvents events;
-    uiTemperature = cameraWorker.update(video.session, live, globalSettings, events);
+    // Never paint current HTTP data over a stalled RTSP frame. A short gap
+    // can also occur entirely between two UI ticks, without a reconnection.
+    const bool gap = video.session && video.session == previous.session &&
+                     video.continuousSinceMs != previous.continuousSinceMs;
+    const auto previousTemperature = uiTemperature;
+    uiTemperature = cameraWorker.update(video.session, live && fresh && !gap, globalSettings, events);
+    if (gap || !fresh || (uiTemperature.state != TemperatureState::Idle &&
+                          uiTemperature.receivedMs < video.continuousSinceMs))
+        uiTemperature = {};
+    if (uiTemperature.state == TemperatureState::Valid &&
+        (previousTemperature.state != TemperatureState::Valid || previousTemperature.session != video.session))
+        traceEvent("Temperature valid");
     if (events.photoSaved)
         flash();
     if (events.photoFailed && events.settingsFailed)
@@ -131,11 +171,20 @@ void camera_ui_update()
     else if (events.calibrationFailed)
         camera_notice("CALIBRATION ERROR");
 
+    // Warn immediately while packets drain, without repeating the same
+    // notice at completion. A later write failure supersedes the warning.
+    if (video.recordingDisplay() != previous.recordingDisplay())
+        showRecording(video.recordingDisplay());
+
     const char *status = "";
     if (live)
     {
-        if (!video.session)
+        if (!cameraConfig().valid())
+            status = "CAMERA CONFIG ERROR";
+        else if (!video.session)
             status = "VIDEO OFFLINE";
+        else if (!fresh)
+            status = "VIDEO HOLD";
         else if (uiTemperature.state == TemperatureState::Frozen)
             status = "TEMP HOLD";
         else if (uiTemperature.state == TemperatureState::Stale)
@@ -163,9 +212,21 @@ bool camera_media_busy()
            video.recording == RecordState::Recording || video.recording == RecordState::Stopping;
 }
 
+static bool canCapture()
+{
+    if (!video.fresh(monotonicMs()))
+        return false;
+    if (galleryIndexBusy())
+    {
+        camera_notice("GALLERY SCANNING");
+        return false;
+    }
+    return true;
+}
+
 void camera_take_photo_from_stream()
 {
-    if (!video.session || cameraWorker.capturePending())
+    if (!canCapture() || cameraWorker.capturePending())
         return;
     std::vector<uint8_t> pixels;
     if (globalSettings.preserveUI)
@@ -182,7 +243,7 @@ void camera_take_photo_from_stream()
     }
     const char *base = allocateNewFilename();
     if (!base || !cameraWorker.capture(base, std::move(pixels)))
-        camera_notice("PHOTO ERROR");
+        camera_notice(galleryIndexBusy() ? "GALLERY SCANNING" : "PHOTO ERROR");
 }
 
 void camera_record_toggle_dump_stream()
@@ -193,11 +254,13 @@ void camera_record_toggle_dump_stream()
         video.recording = RecordState::Stopping;
         showRecording(video.recording);
     }
-    else if (video.session && video.recording != RecordState::Stopping)
+    else if (video.recording != RecordState::Stopping && canCapture())
     {
         if (videoPlayer.startRecording(allocateNewFilename()))
             video.recording = RecordState::Starting;
+        else if (galleryIndexBusy())
+            camera_notice("GALLERY SCANNING");
         else
-            camera_notice("REC ERROR");
+            recordingNotice.show("REC ERROR");
     }
 }

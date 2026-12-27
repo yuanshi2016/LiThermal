@@ -20,7 +20,7 @@ void event_button_clicked_cb(lv_event_t *e)
     switch (code)
     {
     case LV_EVENT_CLICKED:
-        selected_menu_number = reinterpret_cast<int>(e->user_data);
+        selected_menu_number = static_cast<int>(reinterpret_cast<intptr_t>(e->user_data));
         close_for_opening_submenu = true;
         break;
     case LV_EVENT_FOCUSED:
@@ -145,8 +145,16 @@ static void card_menuPage_create()
         card_menuPage.create(lv_layer_sys(), -50, 0, 0, 0, LV_ALIGN_TOP_MID);
         card_menuPage.show(CARD_ANIM_NONE);
         menu_button_2_construct(card_menuPage.obj);
-        lv_group_focus_obj(lv_obj_get_child(card_menuPage.obj, 0));
     }
+    else
+    {
+        // A quick reopen reuses the shrinking card. Its buttons were detached
+        // before closing, so restore them in their original navigation order.
+        auto *group = lv_group_get_default();
+        for (uint32_t i = 0; i < lv_obj_get_child_cnt(card_menuPage.obj); ++i)
+            lv_group_add_obj(group, lv_obj_get_child(card_menuPage.obj, i));
+    }
+    lv_group_focus_obj(lv_obj_get_child(card_menuPage.obj, 0));
 }
 void menu_gallery_show();
 void menu_gallery_loop(bool has_hal_go_back_event);
@@ -205,6 +213,7 @@ void refresh_menu_key()
     {
         if (close_for_opening_submenu || (HAL::key_press_event[1] == true))
         {
+            HAL::releaseMenuFocus();
             if (close_for_opening_submenu == false)
             {
                 current_mode = MODE_MAINPAGE;

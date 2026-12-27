@@ -1,165 +1,216 @@
-#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
-#include <cstdlib>
-// C library headers
-#include <stdio.h>
-#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
-// Linux headers
-#include <fcntl.h>   // Contains file controls like O_RDWR
-#include <errno.h>   // Error integer and strerror() function
-#include <termios.h> // Contains POSIX terminal control definitions
-#include <unistd.h>  // write(), read(), close()
-#include <sys/select.h>
+#include <termios.h>
+#include <unistd.h>
 
-static int serial_fd = -1;
-int serialSetup()
+namespace {
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+constexpr milliseconds transactionTimeout{100};
+constexpr milliseconds sampleInterval{500};
+constexpr milliseconds sampleLifetime{1500};
+constexpr uint8_t readAdc = 0x58, readCharging = 0x59, powerOff = 0x6a;
+int serial_fd = -1;
+
+int serialSetup(const char *device)
 {
-    int serial_port;
-    serial_port = open("/dev/ttyS3", O_RDWR | O_NOCTTY);
-    if (serial_port < 0)
+    const int fd = open(device, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
     {
-        perror("open uart device error\n");
+        perror("Open power UART");
         return -1;
     }
-    // Create new termios struct, we call it 'tty' for convention
-    // No need for "= {0}" at the end as we'll immediately write the existing
-    // config to this struct
-    struct termios tty;
-
-    // Read in existing settings, and handle any error
-    // NOTE: This is important! POSIX states that the struct passed to tcsetattr()
-    // must have been initialized with a call to tcgetattr() overwise behaviour
-    // is undefined
-    if (tcgetattr(serial_port, &tty) != 0)
+    termios tty;
+    if (tcgetattr(fd, &tty) != 0)
     {
-        printf("Error %i from tcgetattr: %s\n", errno, strerror(errno));
-        close(serial_port);
+        perror("Read power UART settings");
+        close(fd);
         return -1;
     }
-    tty.c_iflag &= ~(IGNBRK | BRKINT | ICRNL |
-        INLCR | PARMRK | INPCK | ISTRIP | IXON);
-
-
+    tty.c_iflag &= ~(IGNBRK | BRKINT | IGNCR | ICRNL | INLCR | PARMRK | INPCK |
+                     ISTRIP | IXON | IXOFF);
     tty.c_oflag = 0;
-    //
-    // No line processing
-    //
-    // echo off, echo newline off, canonical mode off,
-    // extended input processing off, signal chars off
-    //
     tty.c_lflag &= ~(ECHO | ECHONL | ICANON | IEXTEN | ISIG);
-
-    //
-    // Turn off character processing
-    //
-    // clear current char size mask, no parity checking,
-    // no output processing, force 8 bit input
-    //
-    tty.c_cflag &= ~(CSIZE | PARENB);
-    tty.c_cflag |= CS8;
-
-    //
-    // One input byte is enough to return from read()
-    // Inter-character timer off
-    //
+    tty.c_cflag &= ~(CSIZE | PARENB | CSTOPB | CRTSCTS);
+    tty.c_cflag |= CS8 | CREAD | CLOCAL;
     tty.c_cc[VMIN] = 1;
     tty.c_cc[VTIME] = 0;
-    cfsetispeed(&tty, B115200);
-    cfsetospeed(&tty, B115200);
-    if (tcsetattr(serial_port, TCSAFLUSH, &tty) != 0)
+    if (cfsetispeed(&tty, B115200) != 0 || cfsetospeed(&tty, B115200) != 0 ||
+        tcsetattr(fd, TCSANOW, &tty) != 0)
     {
-        printf("Error %i from tcsetattr: %s\n", errno, strerror(errno));
-        close(serial_port);
+        perror("Configure power UART");
+        close(fd);
         return -1;
     }
-    tcflush(serial_port, TCIOFLUSH); // Flush serial buffer
-    return serial_port;
+    return fd;
 }
 
-static int serialWrite(int fd, uint8_t command)
+// Nonblocking I/O and a single monotonic deadline cover partial replies,
+// interrupted waits and a full output queue. No UART calls hold the UI lock.
+bool transfer(short event, uint8_t *bytes, size_t count, Clock::time_point deadline)
 {
-    int len;
-    len = write(fd, &command, 1);
-    if (len != 1)
-        return 0;
-    return 1;
-}
-
-#define SERIAL_CMD_READ_ADC 0x58
-#define SERIAL_CMD_POWEROFF 0x6a
-#define SERIAL_CMD_USBMODE_NORMAL 0x11
-#define SERIAL_CMD_USBMODE_WIFI_CAM 0x12
-#define SERIAL_CMD_USBMODE_DIRECT 0x13
-#define SERIAL_CMD_IS_CHARGING 0x59
-
-// Only the battery worker touches the UART until the shutdown join.
-static std::thread batteryWorker;
-static std::atomic<bool> watch{false}, stopping{false}, charging{false};
-static std::atomic<int16_t> voltage{-1};
-
-static bool query(uint8_t command, uint8_t *reply, size_t length)
-{
-    tcflush(serial_fd, TCIFLUSH);
-    if (!serialWrite(serial_fd, command))
-        return false;
-    struct timeval timeout = {0, 100000};
-    while (length)
+    while (count)
     {
-        fd_set set;
-        FD_ZERO(&set);
-        FD_SET(serial_fd, &set);
-        if (select(serial_fd + 1, &set, nullptr, nullptr, &timeout) <= 0)
+        const auto remaining = deadline - Clock::now();
+        if (remaining <= Clock::duration::zero())
+        {
+            errno = ETIMEDOUT;
             return false;
-        ssize_t n = read(serial_fd, reply, length);
+        }
+        pollfd port{serial_fd, event, 0};
+        const int timeout = std::chrono::duration_cast<milliseconds>(remaining).count() + 1;
+        const int ready = poll(&port, 1, timeout);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready < 0)
+            return false;
+        if (!ready || Clock::now() >= deadline)
+        {
+            errno = ETIMEDOUT;
+            return false;
+        }
+        if ((port.revents & (POLLERR | POLLHUP | POLLNVAL)) || !(port.revents & event))
+        {
+            errno = EIO;
+            return false;
+        }
+        const ssize_t n = event == POLLIN ? read(serial_fd, bytes, count) :
+                                           write(serial_fd, bytes, count);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
         if (n <= 0)
             return false;
-        reply += n;
-        length -= n;
+        bytes += n;
+        count -= n;
     }
     return true;
 }
 
-void PowerManager_watchBattery(bool enabled) { watch = enabled; }
-int16_t PowerManager_getBatteryVoltage() { return voltage.load(); }
-bool PowerManager_isCharging() { return charging.load(); }
+bool query(uint8_t command, uint8_t *reply, size_t length, Clock::time_point deadline)
+{
+    return tcflush(serial_fd, TCIFLUSH) == 0 &&
+           transfer(POLLOUT, &command, 1, deadline) &&
+           transfer(POLLIN, reply, length, deadline);
+}
+
+bool requestPowerOff()
+{
+    uint8_t command = powerOff;
+    return transfer(POLLOUT, &command, 1, Clock::now() + transactionTimeout);
+}
+
+struct BatterySample
+{
+    int16_t millivolts;
+    bool charging;
+    Clock::time_point received;
+};
+
+BatterySample readBattery()
+{
+    const auto deadline = Clock::now() + transactionTimeout;
+    uint8_t adc[2], status;
+    if (!query(readAdc, adc, sizeof(adc), deadline))
+        return {};
+    const int mv = (adc[0] << 8) | adc[1];
+    // Assume a single-cell reading in millivolts. The wide 1.0–5.5 V window
+    // only rejects implausible data. It has no role in charge or cutoff policy.
+    if (mv < 1000 || mv > 5500 || !query(readCharging, &status, 1, deadline) || status > 1)
+        return {};
+    const auto now = Clock::now();
+    if (now >= deadline)
+        return {};
+    return {static_cast<int16_t>(mv), status == 1, now};
+}
+
+std::thread batteryWorker;
+std::mutex stateMutex;
+std::condition_variable stateChanged;
+bool watching, stopping;
+unsigned watchGeneration;
+BatterySample latest{};
+
+void runBatteryWorker()
+{
+    std::unique_lock<std::mutex> lock(stateMutex);
+    while (true)
+    {
+        stateChanged.wait(lock, [] { return stopping || watching; });
+        if (stopping)
+            return;
+        const auto request = watchGeneration;
+        lock.unlock();
+        const BatterySample sample = readBattery();
+        lock.lock();
+        // Reject a reply from a previous visit to the menu.
+        if (watchGeneration != request || stopping)
+            continue;
+        latest = sample;
+        stateChanged.wait_for(lock, sampleInterval, [request] {
+            return stopping || watchGeneration != request;
+        });
+    }
+}
+}
+
+void PowerManager_watchBattery(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(stateMutex);
+    if (watching == enabled)
+        return;
+    watching = enabled;
+    ++watchGeneration;
+    latest = {};
+    stateChanged.notify_one();
+}
+
+bool PowerManager_getBattery(int16_t &millivolts, bool &charging)
+{
+    std::lock_guard<std::mutex> lock(stateMutex);
+    const bool valid = latest.millivolts && Clock::now() - latest.received < sampleLifetime;
+    millivolts = valid ? latest.millivolts : 0;
+    charging = valid && latest.charging;
+    return valid;
+}
 
 void PowerManager_init()
 {
-    serial_fd = serialSetup();
-    if (serial_fd < 0)
-        return;
-    batteryWorker = std::thread([] {
-        while (!stopping)
-        {
-            if (watch)
-            {
-                uint8_t data[2];
-                if (query(SERIAL_CMD_READ_ADC, data, 2))
-                    voltage = (data[0] << 8) | data[1];
-                if (query(SERIAL_CMD_IS_CHARGING, data, 1) && data[0] <= 1)
-                    charging = data[0] == 1;
-            }
-            for (int i = 0; i < 10 && !stopping; ++i)
-                usleep(50000);
-        }
-    });
+    serial_fd = serialSetup("/dev/ttyS3");
+    if (serial_fd >= 0)
+        batteryWorker = std::thread(runBatteryWorker);
 }
 
 void PowerManager_stop()
 {
-    stopping = true;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        stopping = true;
+        latest = {};
+        stateChanged.notify_one();
+    }
     if (batteryWorker.joinable())
         batteryWorker.join();
 }
 
 void PowerManager_powerOff()
 {
-    if (serial_fd >= 0 && !serialWrite(serial_fd, SERIAL_CMD_POWEROFF))
+    // The worker has joined. Give the STC8 power command a fresh write deadline.
+    if (serial_fd >= 0 && !requestPowerOff())
         perror("poweroff UART");
-    system("echo 1 > /tmp/poweroff");
-    system("poweroff");
-    // stop here
-    exit(0);
+    if (system("echo 1 > /tmp/poweroff") != 0)
+        fprintf(stderr, "Failed to set poweroff flag\n");
+    if (system("poweroff") != 0)
+    {
+        fprintf(stderr, "Linux poweroff failed\n");
+        exit(EXIT_FAILURE);
+    }
+    exit(EXIT_SUCCESS);
 }

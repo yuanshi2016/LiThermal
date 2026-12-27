@@ -56,8 +56,7 @@ int32_t my_anim_path_ease_in(const lv_anim_t *a)
 void lv_my_anim_cb_pop_up(void *obj, int val)
 {
     lv_obj_t *target_obj = (lv_obj_t *)obj;
-    lv_coord_t y_start = (lv_coord_t)((int)lv_obj_get_user_data(target_obj));
-    int current_y = lv_obj_get_style_y(target_obj, 0);
+    lv_coord_t y_start = static_cast<lv_coord_t>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target_obj)));
     float ang = my_ease_out(val / 100.0) * (40) - 40;
     float y_pos = my_ease_bounce_back(val / 100.0) * (-40) + 40 + y_start;
     float opa = val / 100.0 * 200 + 55;
@@ -68,8 +67,7 @@ void lv_my_anim_cb_pop_up(void *obj, int val)
 void lv_my_anim_cb_fall_down(void *obj, int val)
 {
     lv_obj_t *target_obj = (lv_obj_t *)obj;
-    lv_coord_t y_start = (lv_coord_t)((int)lv_obj_get_user_data(target_obj));
-    int current_y = lv_obj_get_style_y(target_obj, 0);
+    lv_coord_t y_start = static_cast<lv_coord_t>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(target_obj)));
     float ang = my_ease_out(val / 100.0) * (40);
     float y_pos = my_ease_out(val / 100.0) * (40) + y_start;
     float opa = 255.0 - val * 255.0 / 40.0;
@@ -125,7 +123,7 @@ void lv_my_anim_fall_down(lv_obj_t *obj, uint16_t time, uint16_t delay, bool del
         lv_anim_set_ready_cb(&a, [](lv_anim_t *a)
                              {
                 lv_obj_t* obj = (lv_obj_t*)(a->var);
-                lv_coord_t y_start = (lv_coord_t)((int)lv_obj_get_user_data(obj));
+                lv_coord_t y_start = static_cast<lv_coord_t>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(obj)));
                 lv_obj_set_style_opa(obj, 0, 0);
                 lv_obj_set_style_transform_angle(obj, 0, 0);
                 lv_obj_set_y(obj, y_start); });
@@ -135,55 +133,48 @@ void lv_my_anim_fall_down(lv_obj_t *obj, uint16_t time, uint16_t delay, bool del
     lv_anim_start(&a);
 }
 
-void lv_anim_move(lv_obj_t *obj, lv_coord_t x, lv_coord_t y, uint16_t time, uint16_t delay)
+// LVGL matches an animation by object and callback. Cancel a pending move
+// even when a rapid reversal has requested the current position.
+template<void (*set)(lv_obj_t *, lv_coord_t)>
+static void setCoord(void *object, int32_t value)
 {
+    set(static_cast<lv_obj_t *>(object), static_cast<lv_coord_t>(value));
+}
+
+static void animateCoord(lv_obj_t *obj, lv_anim_exec_xcb_t apply, lv_coord_t from,
+                         lv_coord_t to, uint16_t time, uint16_t delay)
+{
+    lv_anim_del(obj, apply);
+    if (from == to)
+        return;
+    if (!time)
+    {
+        apply(obj, to);
+        return;
+    }
     lv_anim_t a;
-    int16_t p;
     lv_anim_init(&a);
     lv_anim_set_var(&a, obj);
     lv_anim_set_path_cb(&a, my_anim_path_ease_out);
     lv_anim_set_time(&a, time);
     lv_anim_set_delay(&a, delay);
-    p = lv_obj_get_style_x(obj, 0);
-    if (p != x)
-    {
-        lv_anim_set_values(&a, p, x);
-        lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_x);
-        lv_anim_start(&a);
-    }
-    p = lv_obj_get_style_y(obj, 0);
-    if (p != y)
-    {
-        lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_y);
-        lv_anim_set_values(&a, p, y);
-        lv_anim_start(&a);
-    }
+    lv_anim_set_values(&a, from, to);
+    lv_anim_set_exec_cb(&a, apply);
+    lv_anim_start(&a);
+}
+
+void lv_anim_move(lv_obj_t *obj, lv_coord_t x, lv_coord_t y, uint16_t time, uint16_t delay)
+{
+    animateCoord(obj, setCoord<lv_obj_set_x>, lv_obj_get_style_x(obj, 0), x, time, delay);
+    animateCoord(obj, setCoord<lv_obj_set_y>, lv_obj_get_style_y(obj, 0), y, time, delay);
 }
 
 void lv_anim_size(lv_obj_t *obj, lv_coord_t w, lv_coord_t h, uint16_t time, uint16_t delay)
 {
-    lv_anim_t a;
-    int16_t p;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, obj);
-    lv_anim_set_path_cb(&a, my_anim_path_ease_out);
-    lv_anim_set_time(&a, time);
-    lv_anim_set_delay(&a, delay);
-    p = lv_obj_get_style_width(obj, 0);
-    if (p != w)
-    {
-        lv_anim_set_values(&a, p, w);
-        lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_width);
-        lv_anim_start(&a);
-    }
-    p = lv_obj_get_style_height(obj, 0);
-    if (p != h)
-    {
-        lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_height);
-        lv_anim_set_values(&a, p, h);
-        lv_anim_start(&a);
-    }
+    animateCoord(obj, setCoord<lv_obj_set_width>, lv_obj_get_style_width(obj, 0), w, time, delay);
+    animateCoord(obj, setCoord<lv_obj_set_height>, lv_obj_get_style_height(obj, 0), h, time, delay);
 }
+
 void lv_anim_fly_up(lv_obj_t *obj, lv_coord_t h, uint16_t time, uint16_t delay)
 {
     lv_anim_t a;
@@ -193,7 +184,7 @@ void lv_anim_fly_up(lv_obj_t *obj, lv_coord_t h, uint16_t time, uint16_t delay)
     lv_anim_set_var(&a, obj);
     p = lv_obj_get_style_y(obj, 0);
     lv_anim_set_values(&a, p + h, p);
-    lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_y);
+    lv_anim_set_exec_cb(&a, setCoord<lv_obj_set_y>);
     lv_anim_set_path_cb(&a, my_anim_path_ease_out);
     lv_anim_set_time(&a, time);
     lv_anim_set_delay(&a, delay);
@@ -209,7 +200,7 @@ void lv_anim_fall_fly(lv_obj_t *obj, lv_coord_t h, uint16_t time, uint16_t delay
     lv_anim_set_var(&a, obj);
     p = lv_obj_get_style_y(obj, 0);
     lv_anim_set_values(&a, p, p + h);
-    lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_y);
+    lv_anim_set_exec_cb(&a, setCoord<lv_obj_set_y>);
     lv_anim_set_path_cb(&a, my_anim_path_ease_in);
     lv_anim_set_time(&a, time);
     lv_anim_set_delay(&a, delay);

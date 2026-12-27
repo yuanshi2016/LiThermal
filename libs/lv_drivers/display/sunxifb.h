@@ -40,7 +40,7 @@ extern "C" {
 /**********************
  * GLOBAL PROTOTYPES
  **********************/
-void sunxifb_init(uint32_t rotated);
+bool sunxifb_init(uint32_t rotated);
 void sunxifb_exit(void);
 void sunxifb_flush(lv_disp_drv_t * drv, const lv_area_t * area, lv_color_t * color_p);
 void sunxifb_get_sizes(uint32_t *width, uint32_t *height);

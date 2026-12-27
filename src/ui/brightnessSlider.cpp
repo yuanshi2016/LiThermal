@@ -1,14 +1,15 @@
 #include "my_main.h"
 
 // 主界面滚动滚轮为调节亮度
-// 跳过lvgl焦点策略，直接在hal线程调节，并弹出亮度条实时反馈
+// 亮度稳定后暂停刷新，隐藏计时器只在调节时运行。
 static lv_obj_t *ui_brightnessSlider = NULL;
 #define UI_BRIGHTNESSBAR_Y -60
 #define UI_BRIGHTNESSBAR_X_HIDE 50
 #define UI_BRIGHTNESSBAR_X_SHOW -10
 #define UI_BRIGHTNESSBAR_HEIGHT_HIDE 60
 #define UI_BRIGHTNESSBAR_HEIGHT_SHOW 102
-#define BRIGHTNESSBAR_AUTO_HIDE_TIME 1 // auto hide when inactive for 2s
+static lv_timer_t *hideTimer;
+static bool expanded;
 
 void ui_brightnessSlider_create()
 {
@@ -40,41 +41,25 @@ void ui_brightnessSlider_create()
     lv_obj_set_style_text_color(ui_Label4, lv_color_hex(0x000000), LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_opa(ui_Label4, 200, 0);
     lv_obj_set_style_text_font(ui_Label4, &ui_font_fontawesome16, LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    hideTimer = lv_timer_create([](lv_timer_t *timer) {
+        lv_timer_pause(timer);
+        expanded = false;
+        lv_anim_move(ui_brightnessSlider, UI_BRIGHTNESSBAR_X_HIDE, UI_BRIGHTNESSBAR_Y);
+        lv_anim_size(ui_brightnessSlider, 40, UI_BRIGHTNESSBAR_HEIGHT_HIDE);
+    }, 1000, nullptr);
+    lv_timer_pause(hideTimer);
 }
 
-void ui_brightnessSlider_loop(int current_brightness)
+void ui_brightnessSlider_show(int current_brightness)
 {
-    static int last_brightness = -1;
-    static time_t last_tick = -1;
-    static bool expanded = false;
-    if (last_brightness == -1)
+    if (!expanded)
     {
-        // 第一次循环
-        last_tick = time(NULL);
-        last_brightness = current_brightness;
+        expanded = true;
+        lv_anim_move(ui_brightnessSlider, UI_BRIGHTNESSBAR_X_SHOW, UI_BRIGHTNESSBAR_Y);
+        lv_anim_size(ui_brightnessSlider, 40, UI_BRIGHTNESSBAR_HEIGHT_SHOW);
     }
-    if (last_brightness != current_brightness)
-    {
-        if (expanded == false)
-        {
-            expanded = true;
-            lv_anim_move(ui_brightnessSlider, UI_BRIGHTNESSBAR_X_SHOW, UI_BRIGHTNESSBAR_Y);
-            lv_anim_size(ui_brightnessSlider, 40, UI_BRIGHTNESSBAR_HEIGHT_SHOW);
-        }
-        last_tick = time(NULL);
-        lv_bar_set_value(ui_brightnessSlider, current_brightness, LV_ANIM_OFF);
-        last_brightness = current_brightness;
-    }
-    else
-    {
-        if (expanded == true)
-        {
-            if (time(NULL) - last_tick >= BRIGHTNESSBAR_AUTO_HIDE_TIME)
-            {
-                expanded = false;
-                lv_anim_move(ui_brightnessSlider, UI_BRIGHTNESSBAR_X_HIDE, UI_BRIGHTNESSBAR_Y);
-                lv_anim_size(ui_brightnessSlider, 40, UI_BRIGHTNESSBAR_HEIGHT_HIDE);
-            }
-        }
-    }
+    lv_bar_set_value(ui_brightnessSlider, current_brightness, LV_ANIM_OFF);
+    lv_timer_reset(hideTimer);
+    lv_timer_resume(hideTimer);
 }

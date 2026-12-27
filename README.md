@@ -1,4 +1,7 @@
 # LiThermal 热成像相机
+
+**TB4117 优化版**　请先阅读 [P1 修改说明与本地编译步骤](docs/P1-修改说明.md)。P1 修复了旧版 P0 在配套 ARM 图像库上可能出现的黑屏，增加了相机本地配置、异步录像和离线恢复。建议使用本仓库源码和配套工具链自行构建，验证范围和上板检查项见说明。
+
 ![封面](https://github.com/user-attachments/assets/4fc6f390-e887-44be-a5c8-28915dc0e16e)
 
 # 相关链接
@@ -46,14 +49,13 @@ CH340 USB转串口（或其它USB转串口，安装好驱动）
 ## 软件
 硬件完成后，解压`PhoenixCard.zip`并打开其中的`PhoenixCard.exe`，打开`tina_t113-100ask_uart1.img`，选择“启动卡”，点击“烧卡”。  
 烧录完成后，将TF卡插入PCB上的TF卡槽，连接屏幕，并重新通过USB上电。如果一切正常，屏幕将亮起并显示开机画面，否则检查你的焊接是否正常。  
-到[LiThermal_Compiler](https://github.com/diylxy/LiThermal_Compiler/actions)这里找到最新的构建结果（Artifacts），下载并按照[“编译后的操作”](https://github.com/diylxy/LiThermal_Compiler?tab=readme-ov-file#%E7%BC%96%E8%AF%91%E5%90%8E%E7%9A%84%E6%93%8D%E4%BD%9C)将文件复制到MTP设备，随后通过adb shell sync刷新写入缓存，并通过adb shell reboot重启设备。  
-如果一切正常，此处会有开机动画并卡在第一阶段，否则重复上一步。
+按 [P1 编译和安装步骤](docs/P1-修改说明.md) 构建本仓库版本。备份原程序后，把解压所得 UDISK 文件夹内的三个文件放到相机 MTP 根目录，等待写入完成并重启。无模组时会显示离线提示，程序继续尝试连接。
 
 ## 摄像头设置
-密码：`Ab123456`  
+请保留模组自己的登录密码，在设备上的 `/etc/lithermal-camera.conf` 设置对应账号与密码。使用原项目配置的旧机可直接升级。
 如果你的海康4117是UVC模式，可以[参考这个](https://www.bilibili.com/read/cv25703139)中关于88179的描述，改回NCM模式并设置IP地址，并使用Linux虚拟机连接，设置管理员密码。 
 如需重置密码，需要到海康官网“密码重置”注册一个账号，并使用“设备网络搜索”通过导出特征文件的方式重置密码。  
-下面是摄像头相关设置，建议按照图片顺序操作，其中IP地址可以在“设备网络搜索”修改，管理员密码改不了可以先设置一个强密码，然后到4117的web里改。  
+下面是摄像头相关设置，建议按照图片顺序操作。请让模组地址与本机配置保持一致。
 视频编码：  
 ![QQ图片20241015215140](https://github.com/user-attachments/assets/1d4b7760-b291-4e4c-89d0-b77a35bd5b06)  
 Web认证：  
@@ -76,8 +78,7 @@ IP地址（也可以在web里改）：
 ![DSC_8541](https://github.com/user-attachments/assets/d806ed85-da94-4f88-8ed7-2d209df5b4eb)  
 
 # 编译教程
-[LiThermal_Compiler](https://github.com/diylxy/LiThermal_Compiler)  
-可以Fork这个仓库和本仓库，修改`LiThermal_Compiler/.gitmodules`中子模块路径为自己的仓库链接，再用vscode.dev修改代码，并利用Github Actions直接编译（理论可行，还未测试，建议用自己的系统编译）。  
+在 WSL2 或 Linux 上将本仓库与 `LiThermal_Compiler` 同级放置，进入本仓库，运行 `bash tools/build_wsl.sh`。脚本从配套仓库当前提交导出工具链，在 Linux 临时目录构建本地源码。[查看构建版本、测试和安装方法](docs/P1-修改说明.md)。
 
 # 常见问题
 以下已知问题来自网友，供大家参考。  
@@ -87,10 +88,10 @@ IP地址（也可以在web里改）：
 按照本文“摄像头设置-图-视频编码”设置。  
 ### 视频花屏
 按照本文“摄像头设置-图-视频旋转”设置。  
-### 用设备网络搜索修改密码时，不让修改成Ab123456，说是弱口令，咋办？
-先改一个强密码，然后进web里面修改。  
+### 模组要求使用强密码
+保留强密码，在设备的相机配置文件写入相同密码并重启应用。配置文件不要上传仓库。
 ### 主菜单卡死
-更新最新LiThermal固件，位于[LiThermal_Compiler](https://github.com/diylxy/LiThermal_Compiler)中的GitHub Actions   
+可先按上面的编译教程更新本仓库程序，P1 已将串口查询移出按键处理流程。
 ### 电脑上面一直不出MTP设备，但adb shell 能正常用
 MTP只支持Windows，如需在其它系统下复制，**参考**以下命令。  
 ```bash

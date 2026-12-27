@@ -1,22 +1,176 @@
 #include <my_main.h>
+#include <cerrno>
+#include <condition_variable>
+#include <system_error>
+
+extern "C" const lv_img_dsc_t clapperboard;
+
+namespace
+{
+static_assert(sizeof(lv_color_t) == 4, "Gallery frames are BGRA");
+struct GalleryFrame
+{
+    int id;
+    bool full, video, ok;
+    GalleryCapture capture;
+    alignas(32) uint8_t pixels[PreviewBytes + AV_INPUT_BUFFER_PADDING_SIZE];
+};
+
+// Pass an already checked, regular JPEG/MJPEG file to FFmpeg. In particular, don't
+// let a replaced path redirect the decoder to another file, FIFO or playlist.
+bool openMedia(VideoCodec &codec, int fd)
+{
+    if (fd < 0)
+        return false;
+    uint8_t marker[2];
+    bool ok = read(fd, marker, sizeof(marker)) == sizeof(marker) &&
+              marker[0] == 0xff && marker[1] == 0xd8;
+    if (ok)
+    {
+        char name[40];
+        snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
+        ok = codec.open(name);
+    }
+    close(fd);
+    return ok;
+}
+
+// Only one request and one decoded frame are retained. The main thread consumes
+// the frame before submitting another request. No LVGL calls or UI pointers here.
+class GalleryDecoder
+{
+    struct Request
+    {
+        int id;
+        bool full, advance;
+    };
+    std::thread worker;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::atomic<bool> cancel{false};
+    bool pending = false, ready = false, stopping = false;
+    Request request{};
+    GalleryFrame frame;
+
+    void decode(VideoCodec &codec, Request job)
+    {
+        frame.id = job.id;
+        frame.full = job.full;
+        // At end of a raw MJPEG, reopen and start again at the first complete frame.
+        bool decoded = job.advance && codec.readFrame();
+        if (!decoded && !cancel)
+        {
+            const int fd = openGalleryMedia(GALLERY_PATH, job.id, job.full, frame.capture);
+            decoded = openMedia(codec, fd) && codec.readFrame();
+        }
+        frame.video = frame.capture.hasVideo();
+        frame.ok = decoded && !cancel && codec.convert(frame.pixels, sizeof(frame.pixels));
+        if (!job.full || !frame.video || !frame.ok)
+            codec.closeInput();
+    }
+
+    void run()
+    {
+        VideoCodec codec(cancel);
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;)
+        {
+            wake.wait(lock, [this] { return pending || stopping; });
+            if (stopping)
+                return;
+            const Request job = request;
+            pending = false;
+            cancel = false;
+            lock.unlock();
+            if (job.id < 0)
+                codec.closeInput();
+            else
+                decode(codec, job);
+            lock.lock();
+            ready = !cancel && job.id >= 0;
+        }
+    }
+
+public:
+    bool start()
+    {
+        if (!worker.joinable())
+        {
+            try
+            {
+                worker = std::thread(&GalleryDecoder::run, this);
+            }
+            catch (const std::system_error &)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void submit(int id, bool full = false, bool advance = false)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        cancel = true;
+        ready = false;
+        request = {id, full, advance};
+        pending = true;
+        wake.notify_one();
+    }
+
+    const GalleryFrame *poll()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!ready)
+            return nullptr;
+        ready = false;
+        return &frame;
+    }
+
+    void stop()
+    {
+        if (!worker.joinable())
+            return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+            cancel = true;
+            wake.notify_one();
+        }
+        worker.join();
+    }
+};
+
+GalleryDecoder decoder;
+lv_timer_t *indexTimer = nullptr;
+lv_timer_t *frameTimer = nullptr;
+bool haveIndex = false;
+lv_obj_t *fullscreen = nullptr;
+lv_obj_t *deleteButton = nullptr;
+bool dirty[5];
+GalleryCapture displayed[5];
+int requestedId = -1;
+uint32_t lastFrameAt;
+bool playing = false;
 
 static lv_obj_t *image_obj[5];
 static lv_color_t canvas_buffer[5][240 * 180];
-static lv_color_t canvas_fullscreen_buffer[320 * 240];
+static lv_color_t canvas_fullscreen_buffer[PreviewWidth * PreviewHeight];
 static int image_src_id[5];
-static lv_draw_img_dsc_t canvas_draw_dsc;
 lv_obj_t *lbl_fileid = NULL;
 static int totalImages = 0;
 static int centerImageID = 0; // 当前屏幕中间显示的图像在数组中的位置
 typedef enum
 {
+    GALLERY_STATE_CLOSED,
+    GALLERY_STATE_SCANNING,
     GALLERY_STATE_LIST,
     GALLERY_STATE_FULLSCREEN,
     GALLERY_STATE_MENU,
 } gallery_state_t;
 #define GALLERY_CARD_SHOW_Y -13
 #define GALLERY_CARD_HIDE_Y -43
-gallery_state_t current_state = GALLERY_STATE_LIST;
+gallery_state_t current_state = GALLERY_STATE_CLOSED;
 MyCard card_gallery;
 
 static int image_pointer_left = 0; // 左边第一个的位置
@@ -25,350 +179,255 @@ static const int image_pos_x_lut[4] = {20, 25, 35, 50};
 static const int image_pos_y_lut[4] = {12, 8, 4, 0};
 static const int image_fly_delay_lut[4] = {150, 100, 50, 0};
 #define GALLERY_POS_RIGHT_X 400
-static void opa_anim_cb(void *obj, int32_t v)
+
+static int centerObject()
 {
-    lv_obj_set_style_opa((lv_obj_t *)obj, v, 0);
+    return (image_pointer_left + 3 - image_spare_left) % 5;
 }
 
-static void lv_anim_opa(lv_obj_t *obj, lv_opa_t opa, uint16_t time, uint16_t delay)
+static void image_obj_render(int slot)
 {
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, obj);
-    lv_anim_set_values(&a, lv_obj_get_style_opa(obj, 0), opa);
-    lv_anim_set_exec_cb(&a, opa_anim_cb);
-    lv_anim_set_time(&a, time);
-    lv_anim_set_delay(&a, delay);
-    lv_anim_start(&a);
+    // Clear the previous occupant immediately. A bad or missing file must never
+    // display someone else's photo under the newly selected file number.
+    memset(canvas_buffer[slot], 0, sizeof(canvas_buffer[slot]));
+    lv_obj_invalidate(image_obj[slot]);
+    displayed[slot].id = -1;
+    dirty[slot] = image_src_id[slot] >= 0;
 }
 
-typedef enum
+static void drawThumbnail(int slot, const GalleryFrame &frame)
 {
-    PHOTO_TYPE_FILE_NOT_FOUND,
-    PHOTO_TYPE_RAW_CAPTURE,
-    PHOTO_TYPE_SCREENSHOT,
-    PHOTO_TYPE_VIDEO,
-} photo_type_t;
-
-static photo_type_t getPhotoType(int id)
-{
-    char filename_buffer[128];
-    struct stat s;
-    sprintf(filename_buffer, GALLERY_PATH "/CAP%05d.jpeg", id);
-    if (stat(filename_buffer, &s) != 0)
-        return PHOTO_TYPE_FILE_NOT_FOUND;
-    sprintf(filename_buffer, GALLERY_PATH "/CAP%05d.raw", id);
-    if (stat(filename_buffer, &s) == 0)
-        return PHOTO_TYPE_RAW_CAPTURE;
-    sprintf(filename_buffer, GALLERY_PATH "/CAP%05d.mjpeg", id);
-    if (stat(filename_buffer, &s) == 0)
-        return PHOTO_TYPE_VIDEO;
-    return PHOTO_TYPE_SCREENSHOT;
-}
-
-/// @brief 渲染图像/视频缩略图到canvas
-/// @param obj_id 对应canvas在image_obj中的位置
-extern "C" const lv_img_dsc_t clapperboard;
-static void image_obj_render(int obj_id)
-{
-    char filename_buffer[128];
-    if (image_src_id[obj_id] < 0)
+    auto *canvas = lv_obj_get_child(image_obj[slot], 0);
+    displayed[slot] = frame.capture;
+    dirty[slot] = false;
+    if (!frame.ok)
+    {
+        // A background card may become the selected card much later.
+        lv_draw_label_dsc_t label;
+        lv_draw_label_dsc_init(&label);
+        label.color = lv_color_white();
+        label.align = LV_TEXT_ALIGN_CENTER;
+        lv_canvas_draw_text(canvas, 0, 80, 240, &label, "IMAGE ERROR");
         return;
-    sprintf(filename_buffer, "/mnt/UDISK/DCIM/CAP%05d.jpeg", image_src_id[obj_id]);
-    lv_obj_t *obj_canvas = lv_obj_get_child(image_obj[obj_id], 0);
-    canvas_draw_dsc.antialias = 0;
-    switch (getPhotoType(image_src_id[obj_id]))
-    {
-    case PHOTO_TYPE_RAW_CAPTURE:
-        canvas_draw_dsc.zoom = 128 * 3;
-        lv_canvas_draw_img(obj_canvas, 0, 0, filename_buffer, &canvas_draw_dsc);
-        break;
-    case PHOTO_TYPE_SCREENSHOT:
-        canvas_draw_dsc.zoom = 192;
-        lv_canvas_draw_img(obj_canvas, 0, 0, filename_buffer, &canvas_draw_dsc);
-        break;
-    case PHOTO_TYPE_VIDEO:
-    {
-        // Old covers are 160x120 HTTP captures. New ones use the first MJPEG frame.
-        lv_img_header_t header{};
-        if (lv_img_decoder_get_info(filename_buffer, &header) != LV_RES_OK || !header.w)
-            break;
-        canvas_draw_dsc.zoom = (240 * 256) / header.w;
-        lv_canvas_draw_img(obj_canvas, 0, 0, filename_buffer, &canvas_draw_dsc);
-        canvas_draw_dsc.zoom = 256;
-        lv_canvas_draw_img(obj_canvas, 10, 10, &clapperboard, &canvas_draw_dsc);
-        break;
     }
-    default:
-        printf("SKIP\n");
-        break;
+    lv_img_dsc_t src{};
+    src.header.w = PreviewWidth;
+    src.header.h = PreviewHeight;
+    src.header.cf = LV_IMG_CF_TRUE_COLOR;
+    src.data_size = PreviewBytes;
+    src.data = frame.pixels;
+    lv_draw_img_dsc_t draw;
+    lv_draw_img_dsc_init(&draw);
+    draw.antialias = false;
+    draw.zoom = (240 * 256) / PreviewWidth;
+    lv_canvas_draw_img(canvas, 0, 0, &src, &draw);
+    if (frame.video)
+    {
+        draw.zoom = 256;
+        lv_canvas_draw_img(canvas, 10, 10, &clapperboard, &draw);
+    }
+}
+
+static void full_screen_hide()
+{
+    decoder.submit(-1);
+    requestedId = -1;
+    playing = false;
+    if (fullscreen)
+        lv_obj_del(fullscreen);
+    fullscreen = nullptr;
+    current_state = GALLERY_STATE_LIST;
+}
+
+static void updateGalleryFrame(lv_timer_t *)
+{
+    if (const auto *frame = decoder.poll())
+    {
+        requestedId = -1;
+        if (frame->full && current_state == GALLERY_STATE_FULLSCREEN)
+        {
+            if (!frame->ok)
+            {
+                full_screen_hide();
+                camera_notice("MEDIA ERROR");
+                return;
+            }
+            memcpy(canvas_fullscreen_buffer, frame->pixels, PreviewBytes);
+            if (!fullscreen)
+            {
+                fullscreen = lv_canvas_create(lv_layer_top());
+                lv_canvas_set_buffer(fullscreen, canvas_fullscreen_buffer, PreviewWidth, PreviewHeight, LV_IMG_CF_TRUE_COLOR);
+                lv_obj_center(fullscreen);
+                lv_obj_fade_in(fullscreen, 300, 0);
+            }
+            lv_obj_invalidate(fullscreen);
+            playing = frame->video;
+        }
+        else if (!frame->full)
+        {
+            for (int i = 0; i < 5; ++i)
+                if (dirty[i] && image_src_id[i] == frame->id)
+                    drawThumbnail(i, *frame);
+        }
+    }
+
+    if (current_state == GALLERY_STATE_FULLSCREEN)
+    {
+        if (playing && requestedId < 0 && lv_tick_elaps(lastFrameAt) >= 40)
+        {
+            requestedId = image_src_id[centerObject()];
+            lastFrameAt = lv_tick_get();
+            decoder.submit(requestedId, true, true);
+        }
+        return;
+    }
+
+    // Always prioritize the selected card, dropping work superseded by rotation.
+    for (int i = 0; i < 4 - image_spare_left; ++i)
+    {
+        const int slot = (centerObject() + 5 - i) % 5;
+        if (!dirty[slot])
+            continue;
+        if (requestedId != image_src_id[slot])
+        {
+            requestedId = image_src_id[slot];
+            decoder.submit(requestedId);
+        }
+        return;
     }
 }
 
 static void image_obj_create()
 {
-    canvas_draw_dsc.angle = 0;
-    canvas_draw_dsc.antialias = 1;
-    canvas_draw_dsc.blend_mode = LV_BLEND_MODE_NORMAL;
-    canvas_draw_dsc.frame_id = 0;
-    canvas_draw_dsc.opa = LV_OPA_COVER;
-    canvas_draw_dsc.pivot.x = 0;
-    canvas_draw_dsc.pivot.y = 0;
-    canvas_draw_dsc.recolor = lv_color_black();
-    canvas_draw_dsc.recolor_opa = 0;
-    canvas_draw_dsc.zoom = 128 * 3;
     image_pointer_left = image_spare_left;
-    memset(image_src_id, 0xff, sizeof(image_src_id));
     for (int i = 3; i >= 0; --i)
-    {
-        if (i == 3)
-            image_src_id[i] = getPrevImage(-1);
-        else if (i >= image_spare_left)
-            image_src_id[i] = getPrevImage(image_src_id[i + 1]);
-        else
-            image_src_id[i] = -1;
-    }
-    for (int i = 0; i < 4; ++i)
-    {
-        image_obj[i] = lv_obj_create(lv_layer_top());
-        lv_obj_clear_flag(image_obj[i], LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_size(image_obj[i], 240, 180);
-        lv_obj_align(image_obj[i], LV_ALIGN_LEFT_MID, image_pos_x_lut[i], image_pos_y_lut[i]);
-        lv_obj_set_style_opa(image_obj[i], 0, 0);
-        lv_obj_set_style_clip_corner(image_obj[i], true, 0);
-        lv_obj_t *canvas_img = lv_canvas_create(image_obj[i]);
-        lv_canvas_set_buffer(canvas_img, canvas_buffer[i], 240, 180, LV_IMG_CF_TRUE_COLOR);
-        lv_obj_center(canvas_img);
-        if (image_spare_left <= i)
-            lv_anim_fly_up(image_obj[i], MY_FLY_ANIM_DEFAULT_HEIGHT, MY_FLY_UP_ANIM_DEFAULT_TIME, image_fly_delay_lut[i]);
-        else
-        {
-            image_src_id[i] = -1;
-        }
-    }
-    image_obj[4] = lv_obj_create(lv_layer_top());
-    lv_obj_clear_flag(image_obj[4], LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(image_obj[4], 240, 180);
-    lv_obj_align(image_obj[4], LV_ALIGN_LEFT_MID, GALLERY_POS_RIGHT_X, 0);
-    lv_obj_set_style_opa(image_obj[4], 0, 0);
-    lv_obj_set_style_clip_corner(image_obj[4], true, 0);
-    lv_obj_t *canvas_img = lv_canvas_create(image_obj[4]);
-    lv_canvas_set_buffer(canvas_img, canvas_buffer[4], 240, 180, LV_IMG_CF_TRUE_COLOR);
-    lv_obj_center(canvas_img);
+        image_src_id[i] = i < image_spare_left ? -1 : getPrevImage(i == 3 ? -1 : image_src_id[i + 1]);
+    image_src_id[4] = -1;
     for (int i = 0; i < 5; ++i)
     {
+        auto *obj = image_obj[i] = lv_obj_create(lv_layer_top());
+        lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(obj, 240, 180);
+        lv_obj_align(obj, LV_ALIGN_LEFT_MID, i == 4 ? GALLERY_POS_RIGHT_X : image_pos_x_lut[i],
+                     i == 4 ? 0 : image_pos_y_lut[i]);
+        lv_obj_set_style_opa(obj, 0, 0);
+        lv_obj_set_style_clip_corner(obj, true, 0);
+        auto *canvas = lv_canvas_create(obj);
+        lv_canvas_set_buffer(canvas, canvas_buffer[i], 240, 180, LV_IMG_CF_TRUE_COLOR);
+        lv_obj_center(canvas);
         image_obj_render(i);
+        if (i < 4 && i >= image_spare_left)
+            lv_anim_fly_up(obj, MY_FLY_ANIM_DEFAULT_HEIGHT, MY_FLY_UP_ANIM_DEFAULT_TIME, image_fly_delay_lut[i]);
     }
 }
 
 static void image_obj_slide_left()
 {
-    int spare_obj = (image_pointer_left + 4 - image_spare_left) % 5;
-    if (image_spare_left >= 3)
+    if (totalImages < 2)
         return;
-    // 处理空闲的obj
-    for (int i = 0; i < 5; ++i)
-    {
-        if (lv_obj_get_child_cnt(image_obj[i]) == 2)
-        {
-            lv_obj_t *btn = lv_obj_get_child(image_obj[i], -1);
-            lv_obj_clear_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_del_delayed(btn, 500);
-        }
-    }
-    lv_obj_set_style_opa(image_obj[spare_obj], LV_OPA_COVER, 0);
-    lv_obj_set_style_transform_angle(image_obj[spare_obj], 0, 0);
-    lv_obj_set_pos(image_obj[spare_obj], GALLERY_POS_RIGHT_X, 0);
-    lv_obj_move_foreground(image_obj[spare_obj]);
-    lv_anim_del(image_obj[spare_obj], NULL);
-    lv_anim_move(image_obj[spare_obj], image_pos_x_lut[3], 0, MY_MOVE_ANIM_DEFAULT_TIME, 0);
-    image_src_id[spare_obj] = getNextImage(image_src_id[(image_pointer_left + 3 - image_spare_left) % 5]);
-    image_obj_render(spare_obj);
-    if (image_src_id[(spare_obj + 4) % 5] > image_src_id[spare_obj])
-        centerImageID = 1;
-    else
-        centerImageID += 1;
+    const int spare = (centerObject() + 1) % 5;
+    auto *obj = image_obj[spare];
+    lv_anim_del(obj, nullptr);
+    lv_obj_set_style_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_transform_angle(obj, 0, 0);
+    lv_obj_set_pos(obj, GALLERY_POS_RIGHT_X, 0);
+    lv_obj_move_foreground(obj);
+    lv_anim_move(obj, image_pos_x_lut[3], 0);
+    image_src_id[spare] = getNextImage(image_src_id[centerObject()]);
+    image_obj_render(spare);
+    centerImageID = centerImageID == totalImages ? 1 : centerImageID + 1;
     lv_label_set_text_fmt(lbl_fileid, "%d/%d", centerImageID, totalImages);
 
     for (int i = 1; i < 4 - image_spare_left; ++i)
     {
-        lv_anim_move(image_obj[(image_pointer_left + i) % 5], image_pos_x_lut[i - 1 + image_spare_left], image_pos_y_lut[i - 1 + image_spare_left], MY_MOVE_ANIM_DEFAULT_TIME, image_fly_delay_lut[i]);
+        const int pos = i - 1 + image_spare_left;
+        lv_anim_move(image_obj[(image_pointer_left + i) % 5], image_pos_x_lut[pos], image_pos_y_lut[pos],
+                     MY_MOVE_ANIM_DEFAULT_TIME, image_fly_delay_lut[i]);
     }
-    lv_anim_del(image_obj[image_pointer_left], NULL);
+    lv_anim_del(image_obj[image_pointer_left], nullptr);
     lv_obj_fade_out(image_obj[image_pointer_left], MY_MOVE_ANIM_DEFAULT_TIME, 0);
     image_pointer_left = (image_pointer_left + 1) % 5;
 }
 
-static void image_obj_slide_right()
+static void image_obj_slide_right(bool deleting)
 {
-    int spare_obj = (image_pointer_left + 4) % 5;
-    if (image_spare_left >= 3)
+    if (!deleting && totalImages < 2)
         return;
-    // 处理空闲的obj
-    for (int i = 0; i < 5; ++i)
+    const int spare = (image_pointer_left + 4) % 5;
+    if (!deleting || totalImages >= 4)
     {
-        if (lv_obj_get_child_cnt(image_obj[i]) == 2)
-        {
-            lv_obj_t *btn = lv_obj_get_child(image_obj[i], -1);
-            lv_obj_clear_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_del_delayed(btn, 500);
-        }
+        auto *obj = image_obj[spare];
+        lv_anim_del(obj, nullptr);
+        lv_obj_set_style_opa(obj, 0, 0);
+        lv_obj_set_style_transform_angle(obj, 0, 0);
+        lv_obj_set_pos(obj, image_pos_x_lut[image_spare_left], image_pos_y_lut[image_spare_left]);
+        lv_obj_move_background(obj);
+        lv_obj_fade_in(obj, MY_MOVE_ANIM_DEFAULT_TIME, 0);
+        image_src_id[spare] = getPrevImage(image_src_id[image_pointer_left]);
+        image_obj_render(spare);
     }
-    lv_obj_set_style_opa(image_obj[spare_obj], 0, 0);
-    lv_obj_set_style_transform_angle(image_obj[spare_obj], 0, 0);
-    lv_obj_set_pos(image_obj[spare_obj], image_pos_x_lut[image_spare_left], image_pos_y_lut[image_spare_left]);
-    lv_obj_move_background(image_obj[spare_obj]);
-    lv_anim_del(image_obj[spare_obj], NULL);
-    lv_obj_fade_in(image_obj[spare_obj], MY_MOVE_ANIM_DEFAULT_TIME, 0);
-    image_src_id[spare_obj] = getPrevImage(image_src_id[image_pointer_left]);
-    image_obj_render(spare_obj);
-    if (image_src_id[(image_pointer_left + (2 - image_spare_left) + 5) % 5] > image_src_id[(image_pointer_left + (3 - image_spare_left) + 5) % 5])
-        centerImageID = totalImages;
+    centerImageID = centerImageID == 1 ? totalImages : centerImageID - 1;
+    lv_label_set_text_fmt(lbl_fileid, "%d/%d", centerImageID, totalImages);
+    for (int i = 0; i < 3 - image_spare_left; ++i)
+    {
+        const int pos = i + 1 + image_spare_left;
+        lv_anim_move(image_obj[(image_pointer_left + i) % 5], image_pos_x_lut[pos], image_pos_y_lut[pos],
+                     MY_MOVE_ANIM_DEFAULT_TIME, image_fly_delay_lut[pos - 1]);
+    }
+    if (deleting)
+    {
+        image_src_id[centerObject()] = -1;
+        dirty[centerObject()] = false;
+        lv_my_anim_fall_down(image_obj[centerObject()], MY_POP_FALL_ANIM_DEFAULT_TIME, 0, false);
+    }
     else
-        centerImageID -= 1;
-    lv_label_set_text_fmt(lbl_fileid, "%d/%d", centerImageID, totalImages);
-
-    for (int i = 0; i < 3 - image_spare_left; ++i)
-    {
-        lv_anim_move(image_obj[(image_pointer_left + i) % 5], image_pos_x_lut[i + 1 + image_spare_left], image_pos_y_lut[i + 1 + image_spare_left], MY_MOVE_ANIM_DEFAULT_TIME, image_fly_delay_lut[i + image_spare_left]);
-    }
-    lv_anim_move(image_obj[(image_pointer_left + 3 - image_spare_left) % 5], GALLERY_POS_RIGHT_X, 0, MY_MOVE_ANIM_DEFAULT_TIME, 0);
-    image_pointer_left = spare_obj;
-}
-static void menu_gallery_hide();
-// 相当于右滑，但当前显示的照片动画不同
-static void image_obj_del_current()
-{
-    if (image_spare_left > 3)
-        return;
-    // 删除对应图像
-    {
-        // TODO: 处理最后一张图像的情况
-        // TODO: 图像个数减少时动画显示错误
-        int img_id_to_remove = image_src_id[(image_pointer_left + 3 - image_spare_left) % 5];
-        totalImages -= 1;
-        centerImageID -= 1;
-        if (centerImageID == 0)
-        {
-            centerImageID = totalImages;
-        }
-        freeFileName(img_id_to_remove);
-        char command_buffer[128];
-        sprintf(command_buffer, "rm " GALLERY_PATH "/CAP%05d.*", img_id_to_remove);
-        system(command_buffer);
-        if (totalImages == 0)
-        {
-            current_mode = MODE_MAINPAGE;
-            menu_gallery_hide();
-            return;
-        }
-    }
-    int spare_obj = (image_pointer_left + 4) % 5;
-    // 处理空闲的obj
-    for (int i = 0; i < 5; ++i)
-    {
-        if (lv_obj_get_child_cnt(image_obj[i]) == 2)
-        {
-            lv_obj_t *btn = lv_obj_get_child(image_obj[i], -1);
-            lv_obj_clear_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_del_delayed(btn, 500);
-        }
-    }
-    if (totalImages >= 4)
-    {
-        lv_obj_set_style_opa(image_obj[spare_obj], 0, 0);
-        lv_obj_set_style_transform_angle(image_obj[spare_obj], 0, 0);
-        lv_obj_set_pos(image_obj[spare_obj], image_pos_x_lut[image_spare_left], image_pos_y_lut[image_spare_left]);
-        lv_obj_move_background(image_obj[spare_obj]);
-        lv_anim_del(image_obj[spare_obj], NULL);
-        lv_obj_fade_in(image_obj[spare_obj], MY_MOVE_ANIM_DEFAULT_TIME, 0);
-        image_src_id[spare_obj] = getPrevImage(image_src_id[image_pointer_left]);
-        image_obj_render(spare_obj);
-    }
-    lv_label_set_text_fmt(lbl_fileid, "%d/%d", centerImageID, totalImages);
-
-    for (int i = 0; i < 3 - image_spare_left; ++i)
-    {
-        lv_anim_move(image_obj[(image_pointer_left + i) % 5], image_pos_x_lut[i + 1 + image_spare_left], image_pos_y_lut[i + 1 + image_spare_left], MY_MOVE_ANIM_DEFAULT_TIME, image_fly_delay_lut[i + image_spare_left]);
-    }
-    lv_anim_del(image_obj[(image_pointer_left + 3 - image_spare_left) % 5], NULL);
-    lv_my_anim_fall_down(image_obj[(image_pointer_left + 3 - image_spare_left) % 5], MY_POP_FALL_ANIM_DEFAULT_TIME, 0, false);
-    if (totalImages < 4)
-    {
+        lv_anim_move(image_obj[centerObject()], GALLERY_POS_RIGHT_X, 0);
+    if (deleting && totalImages < 4)
         image_spare_left = 4 - totalImages;
-    }
     else
-    {
-        image_spare_left = 0;
-        image_pointer_left = spare_obj;
-    }
+        image_pointer_left = spare;
 }
 
-static void image_obj_close()
+static void closeDeleteButton()
 {
-    for (int i = 0; i < 4 - image_spare_left; ++i)
-    {
-        lv_anim_fall_fly(image_obj[(image_pointer_left + i) % 5], MY_FLY_ANIM_DEFAULT_HEIGHT, MY_FLY_DOWN_ANIM_DEFAULT_TIME, image_fly_delay_lut[i + image_spare_left]);
-        lv_obj_del_delayed(image_obj[(image_pointer_left + i) % 5], MY_FLY_DOWN_ANIM_DEFAULT_TIME + image_fly_delay_lut[i + image_spare_left]);
-    }
-    lv_obj_del(image_obj[(image_pointer_left + 4 - image_spare_left) % 5]);
-}
-/////////////////////////////////////////////// 相册全屏显示控件
-lv_obj_t *ffmpeg_fullscreen = NULL;
-static void full_screen_show(int id)
-{
-    photo_type_t type = getPhotoType(id);
-    char file_name_buffer[128];
-    
-    canvas_draw_dsc.antialias = 1;
-
-    if (type == PHOTO_TYPE_FILE_NOT_FOUND)
-    {
-        current_state = GALLERY_STATE_LIST;
-        return;
-    }
-    if (ffmpeg_fullscreen != NULL)
-        lv_obj_del(ffmpeg_fullscreen);
-    if (type == PHOTO_TYPE_VIDEO)
-    {
-        sprintf(file_name_buffer, GALLERY_PATH "/CAP%05d.mjpeg", id);
-        ffmpeg_fullscreen = lv_ffmpeg_player_create(lv_layer_top());
-        lv_ffmpeg_player_set_src(ffmpeg_fullscreen, file_name_buffer);
-        lv_ffmpeg_player_set_cmd(ffmpeg_fullscreen, LV_FFMPEG_PLAYER_CMD_START);
-        lv_ffmpeg_player_set_auto_restart(ffmpeg_fullscreen, true);
-        lv_obj_fade_in(ffmpeg_fullscreen, 500, 750);
-    }
-    else
-    {
-        sprintf(file_name_buffer, GALLERY_PATH "/CAP%05d.jpeg", id);
-        ffmpeg_fullscreen = lv_canvas_create(lv_layer_top());
-        lv_canvas_set_buffer(ffmpeg_fullscreen, canvas_fullscreen_buffer, 320, 240, LV_IMG_CF_TRUE_COLOR);
-        if (type == PHOTO_TYPE_RAW_CAPTURE)
-            canvas_draw_dsc.zoom = 256 * 2 + 2;
-        else
-            canvas_draw_dsc.zoom = 256;
-        lv_canvas_draw_img(ffmpeg_fullscreen, 0, 0, file_name_buffer, &canvas_draw_dsc);
-        lv_obj_fade_in(ffmpeg_fullscreen, 500, 0);
-    }
-    lv_obj_center(ffmpeg_fullscreen);
-    current_state = GALLERY_STATE_FULLSCREEN;
-}
-
-static void full_screen_hide()
-{
-    if (ffmpeg_fullscreen == NULL)
-        return;
-    lv_obj_fade_out(ffmpeg_fullscreen, 500, 0);
-    lv_obj_del_delayed(ffmpeg_fullscreen, 500);
-    ffmpeg_fullscreen = NULL;
+    if (deleteButton)
+        lv_obj_del(deleteButton);
+    deleteButton = nullptr;
     current_state = GALLERY_STATE_LIST;
 }
 
-/////////////////////////////////////////////// 照片删除
-
-void createDeleteButton(lv_obj_t *parent)
+static void releaseGalleryCards()
 {
-    lv_obj_t *button = lv_btn_create(parent);
+    if (frameTimer)
+    {
+        lv_timer_del(frameTimer);
+        frameTimer = nullptr;
+        decoder.submit(-1);
+        requestedId = -1;
+        for (auto &obj : image_obj)
+        {
+            // All five canvases exist even if the gallery has just one picture.
+            lv_obj_del(obj);
+            obj = nullptr;
+        }
+    }
+}
+
+static void menu_gallery_hide()
+{
+    releaseGalleryCards();
+    card_gallery.move(0, GALLERY_CARD_HIDE_Y);
+    lv_obj_del_delayed(card_gallery.obj, MY_MOVE_ANIM_DEFAULT_TIME);
+    card_gallery.obj = nullptr;
+    lbl_fileid = nullptr;
+    current_state = GALLERY_STATE_CLOSED;
+    current_mode = MODE_MAINPAGE;
+}
+
+static void createDeleteButton()
+{
+    current_state = GALLERY_STATE_MENU;
+    auto *button = deleteButton = lv_btn_create(image_obj[centerObject()]);
     lv_obj_set_size(button, 70, 40);
     lv_obj_align(button, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
     lv_obj_set_style_bg_color(button, lv_color_hex(0xf44336), 0);
@@ -377,163 +436,203 @@ void createDeleteButton(lv_obj_t *parent)
     lv_label_set_text(label, "删除");
     lv_obj_set_align(label, LV_ALIGN_RIGHT_MID);
     lv_obj_fade_in(button, 300, 0);
-    lv_obj_set_user_data(button, NULL);
-    lv_obj_add_event_cb(button, [](lv_event_t *e)
-                        {
-        if (e->target->user_data == NULL)
+    lv_group_focus_obj(button);
+    lv_obj_add_event_cb(button, [](lv_event_t *e) {
+        if (e->target != deleteButton || current_state != GALLERY_STATE_MENU)
+            return;
+        if (!e->target->user_data)
         {
             lv_label_set_text(lv_obj_get_child(e->target, 0), "确认删除");
             lv_anim_size(e->target, 120, 40);
-            e->target->user_data = (void*)0x00000004;
+            e->target->user_data = e->target;
+            return;
         }
-        else if (e->target->user_data == (void*)0x00000004)
+        closeDeleteButton();
+        if (!deleteGalleryCapture(displayed[centerObject()]))
         {
-            image_obj_del_current();
-            e->target->user_data = (void*)0x00000008;
-            current_state = GALLERY_STATE_LIST;
-        } }, LV_EVENT_CLICKED, NULL);
+            // MTP may have replaced the displayed group while the dialog was open.
+            releaseGalleryCards();
+            current_state = GALLERY_STATE_SCANNING;
+            lv_label_set_text(lbl_fileid, "Scanning...");
+            startGalleryIndex();
+            camera_notice("DELETE ERROR");
+            return;
+        }
+        totalImages = getTotalImages();
+        if (!totalImages)
+            menu_gallery_hide();
+        else
+            image_obj_slide_right(true);
+    }, LV_EVENT_CLICKED, nullptr);
 }
-/////////////////////////////////////////////// 相册功能及相关状态
-void menu_gallery_show()
+
+static void stopIndexTimer()
 {
-    readFiles(GALLERY_PATH);
-    totalImages = getTotalImages();
-    centerImageID = totalImages;
-    if (totalImages == 0)
+    if (indexTimer)
+        lv_timer_del(indexTimer);
+    indexTimer = nullptr;
+    cancelGalleryScan();
+}
+
+static bool openGalleryDirectory()
+{
+    if (beginGalleryScan(GALLERY_PATH, startGalleryIndex))
+        return true;
+    // A late-mounted card may need the same directory setup as at boot.
+    return errno == ENOENT && mkdir(GALLERY_PATH, 0755) == 0 &&
+           beginGalleryScan(GALLERY_PATH, startGalleryIndex);
+}
+
+static void updateIndex(lv_timer_t *timer)
+{
+    // A collision can request a rescan from the camera page. Don't discard an
+    // in-flight writer's reservation before its first file has appeared.
+    if (haveIndex && current_state == GALLERY_STATE_CLOSED && camera_media_busy())
     {
-        current_mode = MODE_MAINPAGE;
+        lv_timer_set_period(timer, 50);
         return;
     }
-    if (totalImages < 4)
+    GalleryScan result = GalleryScan::Failed;
+    if (galleryIndexBusy() || openGalleryDirectory())
     {
-        image_spare_left = 4 - totalImages;
+        const uint32_t start = lv_tick_get();
+        // Yield between batches even on filesystems that must stat DT_UNKNOWN entries.
+        for (int i = 0; i < 128; ++i)
+        {
+            result = scanGalleryBatch(16);
+            if (result != GalleryScan::Reading || lv_tick_elaps(start) >= 2)
+                break;
+        }
     }
+    if (result == GalleryScan::Reading)
+    {
+        lv_timer_set_period(timer, 5);
+        return;
+    }
+    if (result == GalleryScan::Complete)
+        haveIndex = true;
+    if (haveIndex)
+        stopIndexTimer();
     else
+        lv_timer_set_period(timer, 3000); // A card unavailable at boot may become ready later.
+
+    if (current_state != GALLERY_STATE_SCANNING)
+        return;
+    totalImages = getTotalImages();
+    if (result != GalleryScan::Complete || !totalImages || !decoder.start())
     {
-        image_spare_left = 0;
+        camera_notice(result == GalleryScan::Complete && !totalImages ? "GALLERY EMPTY" : "GALLERY ERROR");
+        menu_gallery_hide();
+        return;
     }
+    centerImageID = totalImages;
+    image_spare_left = totalImages < 4 ? 4 - totalImages : 0;
     image_obj_create();
-    card_gallery.create(lv_layer_top(), 0, GALLERY_CARD_HIDE_Y, 120, 33, LV_ALIGN_TOP_MID);
+    lv_obj_move_foreground(card_gallery.obj);
+    lv_label_set_text_fmt(lbl_fileid, "%d/%d", centerImageID, totalImages);
+    current_state = GALLERY_STATE_LIST;
+    frameTimer = lv_timer_create(updateGalleryFrame, 5, nullptr);
+}
+} // namespace
+
+void startGalleryIndex()
+{
+    if (galleryIndexBusy())
+        return;
+    openGalleryDirectory();
+    if (!indexTimer)
+        indexTimer = lv_timer_create(updateIndex, 5, nullptr);
+    else
+        lv_timer_set_period(indexTimer, 5);
+}
+
+void stopGallery()
+{
+    stopIndexTimer();
+    if (current_state == GALLERY_STATE_FULLSCREEN)
+        full_screen_hide();
+    if (current_state == GALLERY_STATE_MENU)
+        closeDeleteButton();
+    if (current_state != GALLERY_STATE_CLOSED)
+        menu_gallery_hide();
+    decoder.stop();
+}
+
+void menu_gallery_show()
+{
+    if (current_state != GALLERY_STATE_CLOSED)
+        return;
+    current_state = GALLERY_STATE_SCANNING;
+    HAL::key_press_event[2] = HAL::key_press_event[3] = false;
+    card_gallery.create(lv_layer_top(), 0, GALLERY_CARD_HIDE_Y, 140, 33, LV_ALIGN_TOP_MID);
     card_gallery.show(CARD_ANIM_NONE);
     card_gallery.move(0, GALLERY_CARD_SHOW_Y);
-    lv_obj_clear_flag(card_gallery.obj, LV_OBJ_FLAG_SCROLLABLE); /// Flags
+    lv_obj_clear_flag(card_gallery.obj, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_opa(card_gallery.obj, 128, LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_border_width(card_gallery.obj, 0, 0);
     lbl_fileid = lv_label_create(card_gallery.obj);
     lv_obj_set_align(lbl_fileid, LV_ALIGN_TOP_MID);
-    lv_label_set_text_fmt(lbl_fileid, "%d/%d", centerImageID, totalImages);
-    current_state = GALLERY_STATE_LIST;
-    HAL::key_press_event[2] = false; // 菜单按钮事件
-    HAL::key_press_event[3] = false; // 全屏切换按钮事件
+    lv_label_set_text(lbl_fileid, "Scanning...");
+    startGalleryIndex();
 }
 
-static void menu_gallery_hide()
+void menu_gallery_loop(bool back)
 {
-    image_obj_close();
-    card_gallery.move(0, GALLERY_CARD_HIDE_Y);
-    lv_obj_del_delayed(card_gallery.obj, MY_MOVE_ANIM_DEFAULT_TIME);
-    card_gallery.obj = NULL;
-    lbl_fileid = NULL;
-}
+    const int direction = last_encoder_direction;
+    const bool menu = HAL::key_press_event[2];
+    const bool enter = HAL::key_press_event[3];
+    last_encoder_direction = 0;
+    HAL::key_press_event[2] = HAL::key_press_event[3] = false;
 
-void menu_gallery_loop(bool has_hal_go_back_event)
-{
-    if (has_hal_go_back_event)
-    {
-        if (current_state == GALLERY_STATE_LIST)
-        {
-            menu_gallery_hide();
-            current_mode = MODE_MAINPAGE;
-        }
-        else if (current_state == GALLERY_STATE_FULLSCREEN)
-        {
-            full_screen_hide();
-        }
-    }
     switch (current_state)
     {
-    case GALLERY_STATE_LIST:
-        if (last_encoder_direction > 0)
+    case GALLERY_STATE_CLOSED:
+        return;
+    case GALLERY_STATE_SCANNING:
+        if (back)
         {
-            image_obj_slide_right();
-            last_encoder_direction = 0;
+            // Keep an unfinished initial scan running for the camera on the main page.
+            if (haveIndex)
+                stopIndexTimer();
+            menu_gallery_hide();
         }
-        else if (last_encoder_direction < 0)
-        {
-            image_obj_slide_left();
-            last_encoder_direction = 0;
-        }
-        if (HAL::key_press_event[2])
-        {
-            HAL::key_press_event[2] = false;
-            // printf("Gallery menu requested\n");
-            for (int i = 0; i < 5; ++i)
-            {
-                if (i != ((image_pointer_left + 3 - image_spare_left) % 5))
-                {
-                    if (lv_obj_get_child_cnt(image_obj[i]) >= 2)
-                    {
-                        lv_obj_t *btn = lv_obj_get_child(image_obj[i], -1);
-                        lv_obj_del(btn);
-                    }
-                }
-            }
-            createDeleteButton(image_obj[(image_pointer_left + 3 - image_spare_left) % 5]);
-            current_state = GALLERY_STATE_MENU;
-        }
-        if (HAL::key_press_event[3])
-        {
-            HAL::key_press_event[3] = false;
-            full_screen_show(image_src_id[(image_pointer_left + 3 - image_spare_left) % 5]);
-        }
-        break;
+        return;
     case GALLERY_STATE_FULLSCREEN:
-        if (last_encoder_direction > 0)
-        {
-            // TODO: FastForward
-            last_encoder_direction = 0;
-        }
-        else if (last_encoder_direction < 0)
-        {
-            // TODO: Rewind
-            last_encoder_direction = 0;
-        }
-        HAL::key_press_event[2] = false;
-        if (HAL::key_press_event[3])
-        {
-            HAL::key_press_event[3] = false;
+        if (back || enter)
             full_screen_hide();
-        }
-        break;
+        return;
     case GALLERY_STATE_MENU:
-        if (last_encoder_direction > 0)
-        {
-            image_obj_slide_right();
-            last_encoder_direction = 0;
-            current_state = GALLERY_STATE_LIST;
-        }
-        else if (last_encoder_direction < 0)
-        {
-            image_obj_slide_left();
-            last_encoder_direction = 0;
-            current_state = GALLERY_STATE_LIST;
-        }
-        if (HAL::key_press_event[2] || has_hal_go_back_event)
-        {
-            HAL::key_press_event[2] = false;
-            for (int i = 0; i < 5; ++i)
-            {
-                if (lv_obj_get_child_cnt(image_obj[i]) >= 2)
-                {
-                    lv_obj_t *btn = lv_obj_get_child(image_obj[i], -1);
-                    lv_obj_del(btn);
-                }
-            }
-            current_state = GALLERY_STATE_LIST;
-        }
-        HAL::key_press_event[3] = false;
+        if (back || menu || direction)
+            closeDeleteButton();
+        if (back || menu || !direction)
+            return;
         break;
-    default:
+    case GALLERY_STATE_LIST:
+        if (back)
+        {
+            menu_gallery_hide();
+            return;
+        }
+        if (menu)
+        {
+            if (dirty[centerObject()])
+                camera_notice("IMAGE LOADING");
+            else
+                createDeleteButton();
+            return;
+        }
+        if (enter)
+        {
+            current_state = GALLERY_STATE_FULLSCREEN;
+            requestedId = image_src_id[centerObject()];
+            lastFrameAt = lv_tick_get();
+            decoder.submit(requestedId, true);
+            return;
+        }
         break;
     }
+    if (direction > 0)
+        image_obj_slide_right(false);
+    else if (direction < 0)
+        image_obj_slide_left();
 }

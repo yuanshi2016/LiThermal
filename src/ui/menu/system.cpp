@@ -134,6 +134,7 @@ static void card_menu_system_construct(lv_obj_t *parent)
             factory_reset_cnt = 4;
             lv_label_set_text(lv_obj_get_child(e->target, 0), "已恢复");
             settings_default();
+            Backlight_set(globalSettings.brightness);
             cameraWorker.requestSettingsSave(globalSettings);
             lv_obj_clear_state(ui_Checkbox6, LV_STATE_CHECKED);
             lv_obj_clear_state(ui_Checkbox7, LV_STATE_CHECKED);
@@ -165,6 +166,7 @@ void menu_system_show()
 
 void menu_system_hide()
 {
+    HAL::releaseMenuFocus();
     mycardMenuSystem.del(CARD_ANIM_FLY_DOWN);
     cameraWorker.requestSettingsSave(globalSettings);
 }

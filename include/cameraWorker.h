@@ -1,7 +1,7 @@
 #pragma once
 #include "cameraUtils.h"
 #include "settingsStorage.h"
-#include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -15,7 +15,8 @@ struct CameraEvents
     bool calibrationFailed = false;
 };
 
-// UI posts immutable requests. The worker owns the HTTP client and performs slow writes.
+// The UI owns start/stop. Each thread owns its HTTP client, and neither holds
+// the handoff mutex during a request, encoding or file I/O.
 class CameraWorker
 {
 public:
@@ -25,25 +26,31 @@ public:
     void requestSettingsSave(const settingsStorage_t &settings);
     bool capture(const std::string &base, std::vector<uint8_t> pixels);
     bool capturePending();
-    TemperatureSample update(uint32_t session, bool measure, const settingsStorage_t &settings,
+    TemperatureSample update(uint32_t session, bool live, const settingsStorage_t &settings,
                              CameraEvents &events);
 
 private:
-    std::thread worker;
-    std::atomic<bool> stopping{false};
+    std::thread worker, saver;
     std::mutex mutex;
+    std::condition_variable cameraWake, saveWake;
+    std::atomic<bool> running{false}; // Also observed during control HTTP I/O.
     uint32_t session = 0;
-    bool measure = false;
-    bool calibrate = false;
-    bool saveSettings = false;
-    bool capturing = false;
-    settingsStorage_t desired{};
-    settingsStorage_t toSave{};
-    TemperatureSample latest{};
     CameraEvents pending{};
+
+    uint32_t intervalMs = 0;
+    uint32_t measurementEpoch = 0;
+    bool calibrate = false;
+    int palette = 0, center = 0, cursors = 0;
+    TemperatureSample latest{};
+    void run();
+
+    // Coalesce settings to the newest copy. Only one photo may be outstanding.
+    bool saveSettings = false;
+    settingsStorage_t toSave{};
+    uint32_t captureSession = 0;
     std::string basename;
     std::vector<uint8_t> snapshot;
-    void run();
+    void save();
 };
 
 extern CameraWorker cameraWorker;

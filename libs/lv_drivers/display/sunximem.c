@@ -47,7 +47,8 @@ bool sunxifb_mem_init() {
         return true;
 
     memops = GetMemAdapterOpsS();
-    if (SunxiMemOpen(memops) < 0) {
+    if (!memops || SunxiMemOpen(memops) < 0) {
+        memops = NULL;
         perror("Error: cannot open ion device");
         return false;
     }

@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <stdint.h>
+#include <memory>
 #include <string>
 
 extern "C" {
@@ -13,7 +14,18 @@ constexpr int PreviewWidth = 320;
 constexpr int PreviewHeight = 240;
 constexpr int PreviewBytes = PreviewWidth * PreviewHeight * 4;
 
-// Only the stream thread touches the FFmpeg objects, including the muxer.
+// A queued frame outlives its input connection. Only the first packet of
+// each recording carries a separate copy of the stream parameters.
+struct EncodedFrame
+{
+    struct FreePacket { void operator()(AVPacket *p) const { av_packet_free(&p); } };
+    struct FreeParams { void operator()(AVCodecParameters *p) const { avcodec_parameters_free(&p); } };
+    std::unique_ptr<AVPacket, FreePacket> packet;
+    std::unique_ptr<AVCodecParameters, FreeParams> params;
+    AVRational timeBase{};
+};
+
+// The decoder and its input are confined to one thread.
 class VideoCodec
 {
 public:
@@ -26,10 +38,7 @@ public:
     void closeInput();
     bool readFrame();
     bool convert(uint8_t *pixels, size_t capacity);
-    bool startRecording(const std::string &base);
-    bool writePacket();
-    bool finishRecording();
-    bool recording() const { return output != nullptr; }
+    EncodedFrame referenceFrame(bool first) const;
 
 private:
     const std::atomic<bool> &stopping;
@@ -42,11 +51,4 @@ private:
     int64_t deadline = 0;
     static int interrupt(void *opaque);
     bool initInput(const char *url);
-
-    AVFormatContext *output = nullptr;
-    int syncFd = -1;
-    bool headerWritten = false;
-    bool packetFailed = false;
-    int64_t completeBytes = 0;
-    std::string videoPath;
 };

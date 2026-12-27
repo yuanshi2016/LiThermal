@@ -490,7 +490,8 @@ static void draw_main(lv_event_t * e)
              *Will be 0 for the first option, and 1 for the last option (upscaled by << 14)*/
             lv_coord_t remain_h = lv_obj_get_height(label) - normal_label_font->line_height;
             if(remain_h > 0) {
-                label_y_prop = (label_y_prop << 14) / remain_h;
+                /* Labels above the centre have a negative offset. */
+                label_y_prop = (int32_t)(((int64_t)label_y_prop * (1 << 14)) / remain_h);
             }
 
             /*We don't want the selected label start and end exactly where the normal label is as
@@ -499,7 +500,7 @@ static void draw_main(lv_event_t * e)
 
             /*Apply the proportional position to the selected text*/
             int32_t label_sel_y = roller_h / 2 + obj->coords.y1;
-            label_sel_y += ((label_sel_size.y - corr) * label_y_prop) >> 14;
+            label_sel_y += (int32_t)(((int64_t)(label_sel_size.y - corr) * label_y_prop) >> 14);
             label_sel_y -= corr / 2;
 
             lv_coord_t bwidth = lv_obj_get_style_border_width(obj, LV_PART_MAIN);

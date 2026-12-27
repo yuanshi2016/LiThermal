@@ -12,7 +12,7 @@ typedef int32_t s32;
 #include <sunxi_display2.h>
 #include <sys/ioctl.h>
 #include "my_main.h"
-static int backlight_fd = 0;
+static int backlight_fd = -1;
 static unsigned long args[4];
 
 int current_backlight = 170;
@@ -37,7 +37,7 @@ static int Backlight_getCurrent_internal()
 {
     int raw;
     args[0] = 0; // 选择fb0(lcd0)
-    if (backlight_fd <= 0)
+    if (backlight_fd < 0)
         return 170;
     raw = ioctl(backlight_fd, DISP_LCD_GET_BRIGHTNESS, args);
     for (int i = 0; i < 256; ++i)
@@ -50,7 +50,7 @@ static int Backlight_getCurrent_internal()
 
 static void Backlight_setCurrent_internal(int new_backlight)
 {
-    if (backlight_fd <= 0)
+    if (backlight_fd < 0)
         return;
     if (new_backlight > 255)
         new_backlight = 255;
@@ -61,54 +61,45 @@ static void Backlight_setCurrent_internal(int new_backlight)
 }
 
 void ui_brightnessSlider_create();
-void ui_brightnessSlider_loop(int current_brightness);
+void ui_brightnessSlider_show(int current_brightness);
+static lv_timer_t *brightnessTimer;
 
-static void refreshBacklight(lv_timer_t *)
+static void refreshBacklight(lv_timer_t *timer)
 {
-    int target = static_cast<int>(globalSettings.brightness);
+    const int target = static_cast<int>(globalSettings.brightness);
     if (target != current_backlight)
     {
         current_backlight += target > current_backlight ? 1 : -1;
         Backlight_setCurrent_internal(current_backlight);
+        ui_brightnessSlider_show(current_backlight);
     }
-    ui_brightnessSlider_loop(current_backlight);
+    if (target == current_backlight)
+        lv_timer_pause(timer);
 }
 
-void Backlight_set(int new_backlight)
+void Backlight_set(int value)
 {
-    if (new_backlight > 255)
-        new_backlight = 255;
-    globalSettings.brightness = new_backlight;
+    globalSettings.brightness = value < 0 ? 0 : (value > 255 ? 255 : value);
+    if (brightnessTimer)
+        lv_timer_resume(brightnessTimer);
 }
 
 void Backlight_step(int direction)
 {
-    if (direction > 0)
-    {
-        if (globalSettings.brightness <= (255 - 8))
-            globalSettings.brightness += 8;
-        else
-            globalSettings.brightness = 255;
-    }
-    else
-    {
-        if (globalSettings.brightness >= 8)
-            globalSettings.brightness -= 8;
-        else
-            globalSettings.brightness = 0;
-    }
+    if (direction)
+        Backlight_set(static_cast<int>(globalSettings.brightness) + (direction > 0 ? 8 : -8));
 }
 
 void Backlight_init()
 {
     backlight_fd = open("/dev/disp", O_RDWR, 0);
-    if (backlight_fd <= 0)
+    if (backlight_fd < 0)
     {
         printf("open /dev/disp failed.\n");
         return;
     }
     current_backlight = Backlight_getCurrent_internal();
     ui_brightnessSlider_create();
-    lv_timer_create(refreshBacklight, 15, nullptr);
+    brightnessTimer = lv_timer_create(refreshBacklight, 15, nullptr);
     printf("brightness init finished\n");
 }

@@ -1,134 +1,137 @@
-#include <my_main.h>
-
-lv_obj_t *crosshairs_max_obj = NULL;
-lv_obj_t *crosshairs_min_obj = NULL;
-lv_obj_t *crosshairs_max = NULL;
-lv_obj_t *crosshairs_min = NULL;
-lv_obj_t *crosshairs_label_max = NULL;
-lv_obj_t *crosshairs_label_min = NULL;
+#include "my_main.h"
+#include <algorithm>
+#include <cstring>
 
 extern "C" const lv_img_dsc_t crosshairs;
-void ui_crosshairs_updateVisibility()
+lv_obj_t *crosshairs_max_obj, *crosshairs_min_obj;
+lv_obj_t *crosshairs_max, *crosshairs_min;
+lv_obj_t *crosshairs_label_max, *crosshairs_label_min;
+
+namespace {
+struct Box
 {
-    if (globalSettings.use4117Cursors || uiTemperature.state != TemperatureState::Valid ||
-        (current_mode != MODE_MAINPAGE && current_mode != MODE_CAMERA_SETTINGS))
+    int x, y, w, h;
+    bool overlaps(const Box &other) const
     {
-        lv_obj_add_flag(crosshairs_max_obj, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(crosshairs_min_obj, LV_OBJ_FLAG_HIDDEN);
-        return;
+        return other.w && x < other.x + other.w && other.x < x + w &&
+               y < other.y + other.h && other.y < y + h;
     }
-    if (globalSettings.enableMaxValueDisplay)
-    {
-        lv_obj_clear_flag(crosshairs_max_obj, LV_OBJ_FLAG_HIDDEN);
-    }
-    else
-    {
-        lv_obj_add_flag(crosshairs_max_obj, LV_OBJ_FLAG_HIDDEN);
-    }
-    if (globalSettings.enableMinValueDisplay)
-    {
-        lv_obj_clear_flag(crosshairs_min_obj, LV_OBJ_FLAG_HIDDEN);
-    }
-    else
-    {
-        lv_obj_add_flag(crosshairs_min_obj, LV_OBJ_FLAG_HIDDEN);
-    }
-    lv_obj_move_foreground(crosshairs_max_obj);
-    lv_obj_move_foreground(crosshairs_min_obj);
+};
+
+Box placeMarker(lv_obj_t *image, float x, float y)
+{
+    const int width = crosshairs.header.w, height = crosshairs.header.h;
+    // Keep the crosshair centred on the measured pixel, including at the edges.
+    const int left = lroundf(x * (PreviewWidth - 1)) - width / 2;
+    const int top = lroundf(y * (PreviewHeight - 1)) - height / 2;
+    lv_obj_set_pos(image, left, top);
+    return {left, top, width, height};
 }
 
-static void crosshair_anim_move(lv_obj_t *obj, lv_coord_t x, lv_coord_t y)
+Box placeLabel(lv_obj_t *label, float value, const Box &marker,
+               const Box &otherMarker, const Box &otherLabel)
 {
-    lv_anim_t a;
-    int16_t p;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, obj);
-    lv_anim_set_path_cb(&a, lv_anim_path_linear);
-    lv_anim_set_time(&a, 40);
-    lv_anim_set_delay(&a, 0);
-    p = lv_obj_get_style_x(obj, 0);
-    if (p != x)
+    char text[16];
+    snprintf(text, sizeof(text), "%.1f", value);
+    if (std::strcmp(text, lv_label_get_text(label)) != 0)
+        lv_label_set_text(label, text);
+
+    const int w = lv_obj_get_self_width(label), h = lv_obj_get_self_height(label);
+    const int y = std::max(0, std::min(PreviewHeight - h, marker.y + marker.h / 2 - h / 2));
+    constexpr int gap = 2;
+    Box best{};
+    int distance = PreviewHeight + 1;
+    // Prefer either side at the measured height. At a shared corner, stack
+    // the two labels just above/below one another, clear of both markers.
+    for (int left : {marker.x + marker.w + gap, marker.x - gap - w})
     {
-        lv_anim_set_values(&a, p, x);
-        lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_x);
-        lv_anim_start(&a);
+        if (left < 0 || left + w > PreviewWidth)
+            continue;
+        for (int top : {y, otherMarker.y - gap - h, otherMarker.y + otherMarker.h + gap,
+                        otherLabel.y - gap - h, otherLabel.y + otherLabel.h + gap})
+        {
+            const Box candidate{left, top, w, h};
+            if (top < 0 || top + h > PreviewHeight || candidate.overlaps(otherMarker) ||
+                candidate.overlaps(otherLabel) || std::abs(top - y) >= distance)
+                continue;
+            best = candidate;
+            distance = std::abs(top - y);
+        }
     }
-    p = lv_obj_get_style_y(obj, 0);
-    if (p != y)
-    {
-        lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_obj_set_y);
-        lv_anim_set_values(&a, p, y);
-        lv_anim_start(&a);
-    }
+    lv_obj_set_pos(label, best.x, best.y);
+    return best;
 }
+
+bool setVisible(lv_obj_t *obj, bool visible)
+{
+    if (visible == !lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN))
+        return false;
+    if (visible)
+        lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    else
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    return true;
+}
+
+void createMarker(lv_obj_t *&layer, lv_obj_t *&image, lv_obj_t *&label)
+{
+    layer = lv_obj_create(lv_scr_act());
+    lv_obj_remove_style_all(layer);
+    lv_obj_set_size(layer, PreviewWidth, PreviewHeight);
+    lv_obj_center(layer);
+    lv_obj_clear_flag(layer, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(layer, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(layer, LV_OBJ_FLAG_HIDDEN);
+    image = lv_img_create(layer);
+    lv_img_set_src(image, &crosshairs);
+    label = lv_label_create(layer);
+    lv_obj_set_style_pad_all(label, 0, 0);
+    lv_obj_set_style_text_color(label, lv_color_white(), 0);
+    lv_obj_set_style_bg_color(label, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(label, LV_OPA_70, 0);
+    lv_obj_set_style_radius(label, 3, 0);
+}
+}
+
 void ui_crosshairs_updatePos()
 {
-    static uint32_t sequence = 0;
-    static bool visible = false;
-    const bool valid = !globalSettings.use4117Cursors &&
-                       uiTemperature.state == TemperatureState::Valid &&
-                       (current_mode == MODE_MAINPAGE || current_mode == MODE_CAMERA_SETTINGS);
-    if (valid != visible)
-    {
-        ui_crosshairs_updateVisibility();
-        visible = valid;
-        sequence = 0;
-    }
-    if (!valid || sequence == uiTemperature.sequence)
+    static uint32_t sequence, session;
+    if (!crosshairs_max_obj || !crosshairs_min_obj)
+        return;
+    const bool live = !globalSettings.use4117Cursors &&
+                      uiTemperature.state == TemperatureState::Valid &&
+                      (current_mode == MODE_MAINPAGE || current_mode == MODE_CAMERA_SETTINGS);
+    const bool high = live && globalSettings.enableMaxValueDisplay;
+    const bool low = live && globalSettings.enableMinValueDisplay;
+    const bool highChanged = setVisible(crosshairs_max_obj, high);
+    const bool lowChanged = setVisible(crosshairs_min_obj, low);
+    const bool sameSample = sequence == uiTemperature.sequence && session == uiTemperature.session;
+    if ((!high && !low) || (!highChanged && !lowChanged && sameSample))
         return;
     sequence = uiTemperature.sequence;
-    auto draw = [](lv_obj_t *obj, lv_obj_t *label, float x, float y, float value) {
-        char text[16];
-        snprintf(text, sizeof(text), "%.1f", value);
-        lv_label_set_text(label, text);
-        crosshair_anim_move(obj, lroundf(x * (PreviewWidth - 1)) - 7,
-                            lroundf(y * (PreviewHeight - 1)) - 7);
-    };
+    session = uiTemperature.session;
+
     const auto &v = uiTemperature.value;
-    if (globalSettings.enableMaxValueDisplay)
-        draw(crosshairs_max_obj, crosshairs_label_max, v.MaxTemperaturePoint.positionX,
-             v.MaxTemperaturePoint.positionY, v.maxTemperature);
-    if (globalSettings.enableMinValueDisplay)
-        draw(crosshairs_min_obj, crosshairs_label_min, v.MinTemperaturePoint.positionX,
-             v.MinTemperaturePoint.positionY, v.minTemperature);
+    Box highMarker{}, lowMarker{}, highLabel{};
+    if (high)
+        highMarker = placeMarker(crosshairs_max, v.MaxTemperaturePoint.positionX,
+                                 v.MaxTemperaturePoint.positionY);
+    if (low)
+        lowMarker = placeMarker(crosshairs_min, v.MinTemperaturePoint.positionX,
+                                v.MinTemperaturePoint.positionY);
+    if (high)
+        highLabel = placeLabel(crosshairs_label_max, v.maxTemperature, highMarker, lowMarker, {});
+    if (low)
+        placeLabel(crosshairs_label_min, v.minTemperature, lowMarker, highMarker, highLabel);
+}
+
+void ui_crosshairs_updateVisibility()
+{
+    ui_crosshairs_updatePos();
 }
 
 void ui_crosshairs_create()
 {
-    crosshairs_max_obj = lv_obj_create(lv_scr_act());
-    lv_obj_set_size(crosshairs_max_obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_all(crosshairs_max_obj, 0, 0);
-    lv_obj_set_style_bg_opa(crosshairs_max_obj, 0, 0);
-    lv_obj_set_style_border_width(crosshairs_max_obj, 0, 0);
-    lv_obj_set_style_radius(crosshairs_max_obj, 0, 0);
-    lv_obj_add_flag(crosshairs_max_obj, LV_OBJ_FLAG_HIDDEN);
-
-    crosshairs_max = lv_img_create(crosshairs_max_obj);
-    lv_img_set_src(crosshairs_max, &crosshairs);
-    crosshairs_label_max = lv_label_create(crosshairs_max_obj);
-    lv_obj_set_style_bg_color(crosshairs_label_max, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(crosshairs_label_max, LV_OPA_50, 0);
-    lv_obj_set_style_radius(crosshairs_label_max, 3, 0);
-    lv_obj_align_to(crosshairs_label_max, crosshairs_max, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
-
-    crosshairs_min_obj = lv_obj_create(lv_scr_act());
-    lv_obj_set_size(crosshairs_min_obj, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_all(crosshairs_min_obj, 0, 0);
-    lv_obj_set_style_bg_opa(crosshairs_min_obj, 0, 0);
-    lv_obj_set_style_border_width(crosshairs_min_obj, 0, 0);
-    lv_obj_set_style_radius(crosshairs_min_obj, 0, 0);
-    lv_obj_add_flag(crosshairs_min_obj, LV_OBJ_FLAG_HIDDEN);
-
-    crosshairs_min = lv_img_create(crosshairs_min_obj);
-    lv_img_set_src(crosshairs_min, &crosshairs);
-    crosshairs_label_min = lv_label_create(crosshairs_min_obj);
-    lv_obj_set_style_bg_color(crosshairs_label_min, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(crosshairs_label_min, LV_OPA_50, 0);
-    lv_obj_set_style_radius(crosshairs_label_min, 3, 0);
-    lv_obj_align_to(crosshairs_label_min, crosshairs_min, LV_ALIGN_OUT_RIGHT_MID, 0, 0);
-    if (globalSettings.use4117Cursors)
-    {
-        lv_obj_add_flag(crosshairs_max_obj, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(crosshairs_min_obj, LV_OBJ_FLAG_HIDDEN);
-    }
+    createMarker(crosshairs_max_obj, crosshairs_max, crosshairs_label_max);
+    createMarker(crosshairs_min_obj, crosshairs_min, crosshairs_label_min);
 }

@@ -132,7 +132,12 @@ void widget_graph_updateSettings()
         hideGraph();
     lv_timer_set_period(chartTimer, graph_data_interval_table[globalSettings.graphRefreshInterval]);
     if (is_showed)
+    {
         setGraphPosition(globalSettings.graphPos);
+        lv_timer_resume(chartTimer);
+    }
+    else
+        lv_timer_pause(chartTimer);
 }
 
 void widget_graph_create()
@@ -169,13 +174,15 @@ void widget_graph_check_visibility()
     // Even a short drop between two slow chart ticks must break the line.
     if (lastPointValid && uiTemperature.state != TemperatureState::Valid)
         addGap();
-    if (hidden_by_view == true && current_mode != MODE_GALLERY)
+    const bool hidden = current_mode == MODE_GALLERY || current_mode == MODE_GALLERY_MENU;
+    if (hidden_by_view && !hidden)
     {
         widget_graph_updateSettings();
         hidden_by_view = false;
     }
-    if (hidden_by_view == false && current_mode == MODE_GALLERY)
+    if (!hidden_by_view && hidden)
     {
+        lv_timer_pause(chartTimer);
         hideGraph(200);
         hidden_by_view = true;
     }
