@@ -1,7 +1,6 @@
 #include "utils/filenameAllocator.h"
 #include <bitset>
 #include <cerrno>
-#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -78,42 +77,9 @@ void indexEntry(const dirent &entry)
     ++pending->total;
 }
 
-int openDirectory(const char *path)
-{
-    if (!path || !*path)
-        return -1;
-    // O_NOFOLLOW alone only protects the last component (and not a trailing slash).
-    constexpr int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
-    int dir = open(*path == '/' ? "/" : ".", flags);
-    while (dir >= 0 && *path)
-    {
-        path += strspn(path, "/");
-        const auto len = strcspn(path, "/");
-        if (!len)
-            break;
-        if (len > NAME_MAX || (len == 2 && path[0] == '.' && path[1] == '.'))
-        {
-            close(dir);
-            errno = EINVAL;
-            return -1;
-        }
-        char component[NAME_MAX + 1];
-        memcpy(component, path, len);
-        component[len] = '\0';
-        const int child = openat(dir, component, flags);
-        const int error = errno;
-        close(dir);
-        if (child < 0)
-            errno = error;
-        dir = child;
-        path += len;
-    }
-    return dir;
-}
-
 int openIndexedDirectory()
 {
-    const int fd = openDirectory(active->directory.c_str());
+    const int fd = openStorageDirectory(active->directory.c_str());
     if (fd < 0)
         return -1;
     struct stat info;
@@ -228,7 +194,7 @@ int navigate(int current, int step)
 bool beginGalleryScan(const char *directory, void (*requestRescan)())
 {
     cancelGalleryScan();
-    const int fd = openDirectory(directory);
+    const int fd = openStorageDirectory(directory);
     if (fd < 0)
         return false;
     struct stat info;
@@ -323,16 +289,15 @@ int getPrevImage(int current)
     return navigate(current, -1);
 }
 
-const char *allocateNewFilename()
+CaptureTarget allocateCaptureTarget()
 {
-    static std::string result;
     if (reader)
-        return nullptr;
+        return {};
     const int fd = openIndexedDirectory();
     if (fd < 0)
     {
         rescanDirectory();
-        return nullptr;
+        return {};
     }
 
     // Check late additions, but don't synchronously walk a whole newly imported album.
@@ -343,7 +308,7 @@ const char *allocateNewFilename()
         if (id == capacity)
         {
             close(fd);
-            return nullptr;
+            return {};
         }
         const auto base = captureName(id);
         bool occupied = false;
@@ -359,21 +324,29 @@ const char *allocateNewFilename()
             if (errno != ENOENT)
             {
                 close(fd);
-                return nullptr;
+                return {};
             }
         }
         active->occupied.set(id);
         active->next = id + 1;
         if (!occupied)
         {
-            close(fd);
-            result = active->directory + "/" + base;
-            return result.c_str();
+            CaptureTarget result(active->directory + "/" + base);
+            if (!result.pin(fd))
+                return {};
+            return result;
         }
     }
     close(fd);
     rescanDirectory();
-    return nullptr;
+    return {};
+}
+
+const char *allocateNewFilename()
+{
+    static std::string result;
+    result = allocateCaptureTarget().base;
+    return result.empty() ? nullptr : result.c_str();
 }
 
 int openGalleryMedia(const char *directory, int id, bool fullscreen, GalleryCapture &capture)
@@ -381,7 +354,7 @@ int openGalleryMedia(const char *directory, int id, bool fullscreen, GalleryCapt
     capture = {};
     if (id < 0 || id >= capacity)
         return -1;
-    const int dir = openDirectory(directory);
+    const int dir = openStorageDirectory(directory);
     if (dir < 0)
         return -1;
     int fd = -1;
@@ -405,7 +378,7 @@ bool GalleryCapture::sameGroup(const GalleryCapture &other) const
 
 int GalleryCapture::openPhotoDirectory(const char *directory) const
 {
-    const int dir = openDirectory(directory);
+    const int dir = openStorageDirectory(directory);
     if (dir >= 0 && !matchesPhoto(dir, *this))
     {
         close(dir);

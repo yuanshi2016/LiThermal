@@ -36,9 +36,14 @@ public:
 
     bool open(const char *url);
     void closeInput();
-    bool readFrame();
+    // Optional decoder timing in microseconds, excluding demux/network waits.
+    bool readFrame(uint64_t *decodeUs = nullptr);
     bool convert(uint8_t *pixels, size_t capacity);
     EncodedFrame referenceFrame(bool first) const;
+    unsigned packetBytes() const
+    {
+        return packet && packet->size > 0 ? static_cast<unsigned>(packet->size) : 0;
+    }
 
 private:
     const std::atomic<bool> &stopping;

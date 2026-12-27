@@ -1,12 +1,16 @@
 // Real decoder, queue and muxer with a controllable pause at the cover write.
 #include "cameraUtils.h"
 #include "videoPlayer.h"
+#include "recordingFile.h"
 #include "utils/mediaFile.h"
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
 #include <fstream>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 #define TJE_IMPLEMENTATION
@@ -28,19 +32,36 @@ static void waitFor(F predicate)
 }
 
 static std::atomic<bool> entered{false}, blocked{true}, fail{false};
-bool writeNewFile(const std::string &path, const void *data, size_t size, MediaIdentity &identity)
+// Pause the actual first cover flush, without replacing the production writer.
+extern "C" int fsync(int fd)
 {
-    assert(data && size);
-    entered = true;
-    waitFor([] { return !blocked; });
-    if (fail)
-        return false;
-    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
-    assert(fd >= 0);
-    assert(write(fd, data, size) == static_cast<ssize_t>(size));
-    assert(identity.remember(fd));
-    assert(close(fd) == 0);
-    return true;
+    struct stat info;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && !entered.exchange(true))
+    {
+        waitFor([] { return !blocked; });
+        if (fail)
+        {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return static_cast<int>(syscall(SYS_fsync, fd));
+}
+
+static std::atomic<unsigned> freeBytes{64 * 1024 * 1024};
+static std::atomic<bool> readOnly{false}, pauseProbe{false}, probing{false};
+extern "C" int fstatvfs(int fd, struct statvfs *out) noexcept(noexcept(::fstatvfs(fd, out)))
+{
+    if (pauseProbe.exchange(false))
+    {
+        probing = true;
+        waitFor([] { return !probing; });
+    }
+    *out = {};
+    out->f_frsize = 1;
+    out->f_bavail = freeBytes;
+    out->f_flag = readOnly ? ST_RDONLY : 0;
+    return 0;
 }
 
 static size_t makeInput(bool noise)
@@ -194,6 +215,106 @@ static void byteLimitAndShutdown()
     puts("PASS rollback, pending error on shutdown, rejection of late start");
 }
 
+static void capacityAndEstimate()
+{
+    fail = false;
+    const unsigned frameSize = makeInput(false);
+    std::atomic<bool> stop{false};
+    VideoCodec codec(stop);
+    assert(codec.open("in.mjpeg") && codec.readFrame() && codec.packetBytes() == frameSize);
+    VideoRecorder recorder;
+    recorder.start();
+    StorageInfo storage;
+    freeBytes = StorageReserveBytes + 25 * frameSize * 120;
+    recorder.watchStorage(".");
+    waitFor([&] { recorder.poll(nullptr, &storage); return storage.checkedMs != 0; });
+    assert(!storage.estimateValid && storage.availableBytes == freeBytes);
+    const auto now = monotonicMs();
+    for (unsigned i = 0; i <= 25; ++i)
+        recorder.submit(codec, now - 1000 + 40 * i);
+    recorder.poll(nullptr, &storage);
+    assert(storage.estimateValid && storage.remainingSeconds == 120);
+    recorder.requestStop(true); // Never carry an old connection's rate into the next one.
+    recorder.poll(nullptr, &storage);
+    assert(!storage.estimateValid);
+
+    // A blocking idle query must not stand between a press and the first frame.
+    pauseProbe = true;
+    recorder.watchStorage(".");
+    waitFor([] { return probing.load(); });
+    assert(recorder.requestStart("probe"));
+    recorder.submit(codec);
+    waitFor([&] { return recorder.poll() == RecordState::Recording; });
+    recorder.requestStop();
+    waitFor([&] { return recorder.poll() == RecordState::Saved; });
+    probing = false;
+    assert(unlink("probe.mjpeg") == 0 && unlink("probe.jpeg") == 0);
+    recorder.watchStorage(nullptr);
+    puts("PASS actual compressed rate, reserve, discontinuity and stalled idle storage query");
+
+    readOnly = true;
+    assert(recorder.requestStart("locked"));
+    recorder.submit(codec);
+    waitFor([&] { return recorder.poll() == RecordState::StorageReadOnly; });
+    readOnly = false;
+    freeBytes = StorageReserveBytes + 2 * frameSize - 1;
+    assert(recorder.requestStart("full"));
+    recorder.submit(codec);
+    waitFor([&] { return recorder.poll() == RecordState::StorageFull; });
+    for (auto *name : {"locked.mjpeg", "locked.jpeg", "full.mjpeg", "full.jpeg"})
+        assert(access(name, F_OK) < 0);
+
+    // The first packet and its cover fit, but the next packet would eat into
+    // the reserve. Stop and keep the already complete recording playable.
+    freeBytes = StorageReserveBytes + 3 * frameSize - 1;
+    assert(recorder.requestStart("short"));
+    recorder.submit(codec);
+    waitFor([&] { return recorder.poll() == RecordState::Recording; });
+    freeBytes = StorageReserveBytes + frameSize - 1;
+    recorder.submit(codec);
+    waitFor([&] { return recorder.poll() == RecordState::StorageFull; });
+    VideoCodec replay(stop);
+    assert(replay.open("short.mjpeg") && replay.readFrame() && !replay.readFrame());
+    replay.closeInput();
+    assert(unlink("short.mjpeg") == 0 && unlink("short.jpeg") == 0);
+    assert(recorder.shutdown());
+    freeBytes = 64 * 1024 * 1024;
+    puts("PASS read-only, low space before start and early stop at a complete frame");
+}
+
+static void changedStorage()
+{
+    makeInput(false);
+    std::atomic<bool> stop{false};
+    VideoCodec codec(stop);
+    assert(codec.open("in.mjpeg") && codec.readFrame());
+    assert(mkdir("card", 0700) == 0);
+    CaptureTarget target("card/clip");
+    assert(target.pin(openStorageDirectory("card")));
+    VideoRecorder recorder;
+    recorder.start();
+    assert(recorder.requestStart(target));
+    assert(rename("card", "old") == 0 && mkdir("card", 0700) == 0);
+    recorder.submit(codec);
+    waitFor([&] { return recorder.poll() == RecordState::StorageChanged; });
+    assert(rmdir("card") == 0 && rmdir("old") == 0);
+    assert(recorder.shutdown());
+
+    RecordingFile file;
+    for (const char *changed : {"edit.jpeg", "edit.mjpeg"})
+    {
+        assert(file.open("edit", codec.referenceFrame(true)));
+        const int host = open(changed, O_WRONLY);
+        assert(host >= 0 && pwrite(host, "HOST", 4, 0) == 4 && close(host) == 0);
+        assert(!file.finish() && file.error() == StorageError::Changed);
+        char data[4];
+        std::ifstream input(changed, std::ios::binary);
+        assert(input.read(data, 4) && std::string(data, 4) == "HOST");
+        assert(unlink("edit.jpeg") == 0 && unlink("edit.mjpeg") == 0);
+    }
+    puts("PASS queued card swap and equal-length in-place video or cover edits");
+}
+
 int main()
 {
     av_log_set_level(AV_LOG_ERROR);
@@ -202,6 +323,8 @@ int main()
     disconnectBeforeFirstFrame();
     slowStorage();
     byteLimitAndShutdown();
+    capacityAndEstimate();
+    changedStorage();
     assert(unlink("in.mjpeg") == 0 && unlink("seed.jpeg") == 0);
     assert(chdir("/") == 0 && rmdir(dir) == 0);
     return 0;

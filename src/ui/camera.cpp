@@ -2,6 +2,8 @@
 #include "cameraConfig.h"
 #include "lottie_rec.h"
 #include "runtimeStats.h"
+#include <cstdio>
+#include <cstring>
 
 static_assert(sizeof(lv_color_t) == 4, "The camera preview uses BGRA pixels");
 TemperatureSample uiTemperature;
@@ -46,6 +48,103 @@ static lv_obj_t *makeLabel(lv_obj_t *parent, lv_align_t align, int y)
     return label;
 }
 
+
+static lv_obj_t *controlLabel, *storageLabel;
+static CameraControlState controlState = CameraControlState::Idle;
+
+static lv_obj_t *indicator(lv_align_t alignment, int x)
+{
+    auto *label = makeLabel(lv_layer_top(), alignment, 4);
+    lv_obj_set_x(label, x);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xffca84), 0);
+    return label;
+}
+
+static void indicate(lv_obj_t *label, const char *text)
+{
+    if (!*text)
+    {
+        if (!lv_obj_has_flag(label, LV_OBJ_FLAG_HIDDEN))
+            lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    if (strcmp(lv_label_get_text(label), text))
+        lv_label_set_text(label, text);
+    lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
+}
+
+static const char *photoError(StorageError error)
+{
+    switch (error)
+    {
+    case StorageError::Full: return "STORAGE FULL";
+    case StorageError::ReadOnly: return "STORAGE READ ONLY";
+    case StorageError::Changed: return "STORAGE CHANGED";
+    default: return "PHOTO ERROR";
+    }
+}
+
+static void updateIndicators(const CameraEvents &events, bool live, uint64_t now)
+{
+    static uint64_t pendingSince;
+    static bool failed;
+    static uint64_t submittedUntil;
+    if (events.control != controlState)
+    {
+        controlState = events.control;
+        if (controlState == CameraControlState::Idle || controlState == CameraControlState::Pending)
+        {
+            pendingSince = now;
+            submittedUntil = 0;
+            failed = false;
+        }
+        if (controlState == CameraControlState::Failed || controlState == CameraControlState::Retrying)
+            failed = true;
+        if (controlState == CameraControlState::Submitted && failed)
+        {
+            submittedUntil = now + 1800;
+            failed = false;
+        }
+    }
+    const char *control = "";
+    if (live && video.session)
+    {
+        if (controlState == CameraControlState::Failed)
+            control = "CFG FAILED";
+        else if (controlState == CameraControlState::Retrying)
+            control = "CFG RETRY";
+        else if (controlState == CameraControlState::Pending && now - pendingSince > 500)
+            control = "CFG PENDING";
+        else if (now < submittedUntil)
+            control = "CFG SENT";
+    }
+    indicate(controlLabel, control);
+
+    const auto &space = video.storage;
+    char text[32]{};
+    if (live && space.checkedMs && now - space.checkedMs < 15000)
+    {
+        if (space.error == StorageError::ReadOnly)
+            strcpy(text, "READ ONLY");
+        else if (space.error == StorageError::Full)
+            strcpy(text, "STORAGE FULL");
+        else if (space.error != StorageError::None)
+            strcpy(text, "CHECK STORAGE");
+        else if (space.estimateValid && video.recording == RecordState::Recording)
+        {
+            const uint64_t left = space.remainingSeconds;
+            if (left < 60)
+                snprintf(text, sizeof(text), "~%u s left", unsigned(left));
+            else
+                snprintf(text, sizeof(text), "~%llu min left", (unsigned long long)(left / 60));
+        }
+        else if (space.availableBytes < 16 * 1024 * 1024)
+            snprintf(text, sizeof(text), "%u MiB free", unsigned(space.availableBytes >> 20));
+    }
+    indicate(storageLabel, text);
+}
+
 void camera_ui_init()
 {
     image.header.w = PreviewWidth;
@@ -65,6 +164,8 @@ void camera_ui_init()
     lv_obj_set_style_border_width(recDot, 0, 0);
     lv_obj_set_style_bg_color(recDot, lv_color_hex(0xff0000), 0);
     lv_obj_add_flag(recDot, LV_OBJ_FLAG_HIDDEN);
+    controlLabel = indicator(LV_ALIGN_TOP_LEFT, 4);
+    storageLabel = indicator(LV_ALIGN_TOP_RIGHT, -21);
 }
 
 void camera_notice(const char *text)
@@ -110,6 +211,15 @@ static void showRecording(RecordState state)
     case RecordState::BufferFull:
         recordingNotice.show("REC STOPPED - BUFFER FULL");
         break;
+    case RecordState::StorageFull:
+        recordingNotice.show("REC STOPPED - LOW SPACE");
+        break;
+    case RecordState::StorageReadOnly:
+        recordingNotice.show("REC - READ ONLY");
+        break;
+    case RecordState::StorageChanged:
+        recordingNotice.show("REC - STORAGE CHANGED");
+        break;
     case RecordState::Error:
         recordingNotice.show("REC ERROR");
         break;
@@ -123,6 +233,16 @@ static void showRecording(RecordState state)
 
 void camera_ui_update()
 {
+    static bool covered;
+    static uint64_t visibleAt;
+    const bool hidePreview = galleryCoversPreview();
+    if (covered != hidePreview)
+    {
+        covered = hidePreview;
+        videoPlayer.setPreviewVisible(!covered);
+        if (!covered)
+            visibleAt = monotonicMs();
+    }
     const auto previous = video;
     video = videoPlayer.poll();
     const uint64_t now = monotonicMs();
@@ -146,7 +266,7 @@ void camera_ui_update()
     if (video.stoppingError == RecordState::Idle)
         recordingNotice.expire(now);
 
-    const bool live = current_mode == MODE_MAINPAGE || current_mode == MODE_CAMERA_SETTINGS;
+    const bool live = !covered && (current_mode == MODE_MAINPAGE || current_mode == MODE_CAMERA_SETTINGS);
     CameraEvents events;
     // Never paint current HTTP data over a stalled RTSP frame. A short gap
     // can also occur entirely between two UI ticks, without a reconnection.
@@ -160,12 +280,13 @@ void camera_ui_update()
     if (uiTemperature.state == TemperatureState::Valid &&
         (previousTemperature.state != TemperatureState::Valid || previousTemperature.session != video.session))
         traceEvent("Temperature valid");
+    updateIndicators(events, live, now);
     if (events.photoSaved)
         flash();
     if (events.photoFailed && events.settingsFailed)
         camera_notice("SAVE ERROR");
     else if (events.photoFailed)
-        camera_notice("PHOTO ERROR");
+        camera_notice(photoError(events.photoError));
     else if (events.settingsFailed)
         camera_notice("SETTINGS ERROR");
     else if (events.calibrationFailed)
@@ -184,7 +305,7 @@ void camera_ui_update()
         else if (!video.session)
             status = "VIDEO OFFLINE";
         else if (!fresh)
-            status = "VIDEO HOLD";
+            status = now - visibleAt >= PreviewTimeoutMs ? "VIDEO HOLD" : "";
         else if (uiTemperature.state == TemperatureState::Frozen)
             status = "TEMP HOLD";
         else if (uiTemperature.state == TemperatureState::Stale)
@@ -241,7 +362,7 @@ void camera_take_photo_from_stream()
             return;
         }
     }
-    const char *base = allocateNewFilename();
+    const auto base = allocateCaptureTarget();
     if (!base || !cameraWorker.capture(base, std::move(pixels)))
         camera_notice(galleryIndexBusy() ? "GALLERY SCANNING" : "PHOTO ERROR");
 }
@@ -256,7 +377,7 @@ void camera_record_toggle_dump_stream()
     }
     else if (video.recording != RecordState::Stopping && canCapture())
     {
-        if (videoPlayer.startRecording(allocateNewFilename()))
+        if (videoPlayer.startRecording(allocateCaptureTarget()))
             video.recording = RecordState::Starting;
         else if (galleryIndexBusy())
             camera_notice("GALLERY SCANNING");

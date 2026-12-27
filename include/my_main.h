@@ -2,7 +2,6 @@
 // 参数配置
 #define GALLERY_PATH "/mnt/UDISK/DCIM"
 // 注意：图像命名格式固定为：CAP+5位数字.[jpeg/mjpeg]
-#define SETTINGS_PATH "/mnt/UDISK/settings.dat"
 // 系统头文件
 #include <stdio.h>
 #include <stdint.h>

@@ -1,33 +1,39 @@
 #include "recordingFile.h"
+#include "cameraUtils.h"
+#include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 
 // Bind the muxer to the original O_EXCL descriptor. Opening the pathname a
 // second time could truncate a different file if the host just replaced it.
-static int writePacket(void *opaque, uint8_t *data, int size)
+int RecordingFile::writePacket(void *opaque, uint8_t *data, int size)
 {
-    const int fd = *static_cast<int *>(opaque);
+    auto &sink = *static_cast<Sink *>(opaque);
     int offset = 0;
     while (offset < size)
     {
-        const ssize_t n = ::write(fd, data + offset, size - offset);
+        const ssize_t n = ::write(sink.fd, data + offset, size - offset);
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)
-            return AVERROR(n < 0 ? errno : EIO);
+        {
+            sink.error = n < 0 ? errno : EIO;
+            return AVERROR(sink.error);
+        }
         offset += n;
+        sink.accepted += n;
     }
     return size;
 }
 
-static bool attachOutput(AVFormatContext *output, int &fd)
+bool RecordingFile::attachOutput()
 {
     constexpr int capacity = 16384;
     auto *buffer = static_cast<uint8_t *>(av_malloc(capacity));
     if (!buffer)
         return false;
-    output->pb = avio_alloc_context(buffer, capacity, 1, &fd, nullptr, writePacket, nullptr);
+    output->pb = avio_alloc_context(buffer, capacity, 1, &sink, nullptr, writePacket, nullptr);
     if (!output->pb)
     {
         av_free(buffer);
@@ -37,47 +43,101 @@ static bool attachOutput(AVFormatContext *output, int &fd)
     return true;
 }
 
-bool RecordingFile::open(const std::string &base, EncodedFrame first)
+bool RecordingFile::open(const CaptureTarget &base, EncodedFrame first)
 {
     auto *packet = first.packet.get();
-    if (base.empty() || output || !packet || !first.params ||
+    if (output || sink.fd >= 0)
+        return false;
+    failure = StorageError::IO;
+    space = {};
+    if (base.empty() || !packet || !packet->data || packet->size <= 0 || !first.params ||
         first.params->codec_id != AV_CODEC_ID_MJPEG)
         return false;
-    sourceTimeBase = first.timeBase;
-    videoPath = base + ".mjpeg";
-    coverPath = base + ".jpeg";
-    fd = ::open(videoPath.c_str(), O_WRONLY | O_EXCL | O_CREAT, 0644);
-    if (fd < 0)
+    target = base;
+    failure = target.prepare(static_cast<uint64_t>(packet->size) * 2, &space);
+    if (failure != StorageError::None)
+    {
+        target = {};
         return false;
+    }
+    sourceTimeBase = first.timeBase;
+    videoName = target.leaf(".mjpeg");
+    coverName = target.leaf(".jpeg");
+    const int dir = target.directoryFd();
+    sink.fd = openat(dir, videoName.c_str(), O_RDWR | O_APPEND | O_EXCL | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (sink.fd < 0)
+    {
+        failure = storageError(errno);
+        target = {};
+        return false;
+    }
+    if (!video.remember(sink.fd, 0))
+    {
+        failure = StorageError::Changed;
+        closeFile(packet);
+        return false;
+    }
 
     AVStream *stream = nullptr;
-    if (avformat_alloc_output_context2(&output, nullptr, "mjpeg", videoPath.c_str()) >= 0 && output)
+    if (avformat_alloc_output_context2(&output, nullptr, "mjpeg", videoName.c_str()) >= 0 && output)
         stream = avformat_new_stream(output, nullptr);
     if (stream)
         stream->time_base = sourceTimeBase;
     if (stream && avcodec_parameters_copy(stream->codecpar, first.params.get()) >= 0 &&
-        attachOutput(output, fd) &&
+        attachOutput() &&
         avformat_write_header(output, nullptr) >= 0)
     {
         headerWritten = true;
-        if (write(first) && writeNewFile(coverPath, packet->data, packet->size, cover))
+        if (write(first) && target.current() &&
+            writeMediaPart(dir, coverName, packet->data, packet->size, cover, failure))
         {
             coverBytes = packet->size;
-            MediaIdentity video;
-            if (video.remember(fd) && video.matches(videoPath, completeBytes))
+            space.availableBytes -= coverBytes;
+            if (syncStorage(dir, failure, true) && target.current() && target.absent(".raw") &&
+                video.matches(dir, videoName) && mediaBytesMatch(sink.fd, 0, packet->data, packet->size) &&
+                cover.verify(dir, coverName, packet->data, packet->size))
                 return true;
         }
+        if (failure == StorageError::None)
+            failure = StorageError::Changed;
     }
 
     // No usable capture was announced. Roll back only our newly created file.
-    closeFile(true);
+    if (failure == StorageError::None)
+        failure = StorageError::IO;
+    closeFile(packet);
     return false;
+}
+
+bool RecordingFile::canAppend(int size)
+{
+    // Debit admitted payloads between actual filesystem samples. Always probe
+    // again at the limit so a newly freed card can continue recording.
+    const int dir = target.directoryFd();
+    const auto need = StorageReserveBytes + static_cast<uint64_t>(size) * (coverBytes ? 1 : 2);
+    if (monotonicMs() - space.checkedMs >= 1000 || space.availableBytes < need)
+    {
+        if (!target.current() || !target.absent(".raw"))
+            failure = StorageError::Changed;
+        else
+        {
+            space = storageInfo(dir);
+            failure = space.error;
+            if (failure == StorageError::None && space.availableBytes < need)
+                failure = StorageError::Full;
+        }
+    }
+    if (!video.matches(dir, videoName) || (coverBytes && !cover.matches(dir, coverName)))
+        failure = StorageError::Changed;
+    return failure == StorageError::None;
 }
 
 bool RecordingFile::write(const EncodedFrame &frame)
 {
     auto *packet = frame.packet.get();
     if (!headerWritten || packetFailed || !packet || !packet->data || packet->size <= 0)
+        return false;
+    if (!canAppend(packet->size))
         return false;
     AVStream *out = output->streams[0];
     av_packet_rescale_ts(packet, sourceTimeBase, out->time_base);
@@ -87,21 +147,66 @@ bool RecordingFile::write(const EncodedFrame &frame)
     // A successful muxer call can still leave a buffered filesystem error.
     avio_flush(output->pb);
     const int64_t position = avio_tell(output->pb);
-    if (result < 0 || output->pb->error < 0 || position <= completeBytes)
+    // The raw MJPEG muxer stores packet bytes unchanged. Check just this
+    // packet in the page cache instead of rereading a long clip on stop.
+    const auto accepted = sink.accepted - completeBytes;
+    MediaIdentity current;
+    if (accepted < 0 || accepted > packet->size || !current.remember(sink.fd, sink.accepted) ||
+        !mediaBytesMatch(sink.fd, completeBytes, packet->data, accepted) ||
+        !current.matches(target.directoryFd(), videoName))
     {
+        failure = StorageError::Changed;
         packetFailed = true;
         return false;
     }
+    video = current;
+    if (result < 0 || output->pb->error < 0 || position != sink.accepted || accepted != packet->size)
+    {
+        failure = storageError(sink.error);
+        packetFailed = true;
+        // Trim only bytes known to be the prefix of this failed packet.
+        if (completeBytes && accepted && ftruncate(sink.fd, completeBytes) == 0)
+            video.remember(sink.fd, completeBytes);
+        return false;
+    }
     completeBytes = position;
+    space.availableBytes -= accepted;
     return true;
 }
 
 bool RecordingFile::finish()
 {
-    return closeFile(false);
+    return closeFile(nullptr);
 }
 
-bool RecordingFile::closeFile(bool rollback)
+bool RecordingFile::coverMatches() const
+{
+    const int dir = target.directoryFd();
+    if (!coverBytes || !cover.matches(dir, coverName))
+        return false;
+    const int fd = openat(dir, coverName.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    if (!cover.matchesDescriptor(fd))
+    {
+        close(fd);
+        return false;
+    }
+    unsigned char bytes[4096];
+    int offset = 0;
+    while (offset < coverBytes)
+    {
+        const auto n = read(fd, bytes, std::min<int>(sizeof(bytes), coverBytes - offset));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0 || !mediaBytesMatch(sink.fd, offset, bytes, n))
+            break;
+        offset += n;
+    }
+    return close(fd) == 0 && offset == coverBytes && cover.matches(dir, coverName);
+}
+
+bool RecordingFile::closeFile(const AVPacket *rollback)
 {
     bool ok = true;
     if (output)
@@ -119,29 +224,38 @@ bool RecordingFile::closeFile(bool rollback)
         avformat_free_context(output);
         output = nullptr;
     }
-    if (fd >= 0)
+    if (sink.fd >= 0)
     {
-        // Raw MJPEG needs no index. A short write can leave a torn final JPEG.
-        // Trim only that failed packet, after flushing the muxer.
-        if (packetFailed && completeBytes > 0 && ftruncate(fd, completeBytes) != 0)
-            perror("Could not trim incomplete MJPEG frame");
-        if (fsync(fd) != 0 || packetFailed || !completeBytes)
-            ok = false;
-        MediaIdentity identity;
-        if (!identity.remember(fd) || !identity.matches(videoPath, rollback ? -1 : completeBytes))
-            ok = false;
-        else if (rollback && unlink(videoPath.c_str()) != 0)
-            perror("Could not remove incomplete recording");
-        if (coverBytes && cover.matches(coverPath, coverBytes))
+        const int dir = target.directoryFd();
+        if (rollback)
         {
-            if (rollback && unlink(coverPath.c_str()) != 0)
-                perror("Could not remove incomplete cover");
+            if (sink.accepted <= rollback->size)
+                video.rollback(dir, videoName, rollback->data, sink.accepted);
+            cover.rollback(dir, coverName, rollback->data, rollback->size);
         }
-        else
+        else if (!syncStorage(sink.fd, failure) || packetFailed || !completeBytes)
             ok = false;
-        if (::close(fd) != 0)
+        else if (video.file.st_size != completeBytes || !video.matchesDescriptor(sink.fd) || !coverMatches())
+        {
+            failure = StorageError::Changed;
             ok = false;
-        fd = -1;
+        }
+        if (::close(sink.fd) != 0)
+        {
+            failure = storageError(errno);
+            ok = false;
+        }
+        if (!rollback && ok && (!target.current() || !target.absent(".raw") ||
+                               !video.matches(dir, videoName) || !cover.matches(dir, coverName)))
+        {
+            failure = StorageError::Changed;
+            ok = false;
+        }
+        if (!ok && failure == StorageError::None)
+            failure = StorageError::IO;
+        sink = {};
+        target = {};
+        cover = video = {};
     }
     headerWritten = packetFailed = false;
     completeBytes = 0;

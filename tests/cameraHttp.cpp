@@ -1,4 +1,4 @@
-// Exercise the real HTTP client and both worker threads on loopback only.
+// Exercise the real HTTP clients and all three worker threads on loopback only.
 #include "cameraConfig.h"
 #include "cameraWorker.h"
 #include "utils/thermalFiles.h"
@@ -38,7 +38,7 @@ static void listenLocally()
     port = ntohs(address.sin_port);
 }
 
-static int acceptRequest(const char *path)
+static int acceptRequest(const char *path, std::string *received = nullptr)
 {
     pollfd ready{listener, POLLIN, 0};
     assert(poll(&ready, 1, 3000) == 1);
@@ -61,6 +61,8 @@ static int acceptRequest(const char *path)
     }
     assert(request.find(path) != std::string::npos);
     assert(request.find("Authorization: Basic bW9jazp0ZXN0LW9ubHk=\r\n") != std::string::npos);
+    if (received)
+        *received = request;
     return peer;
 }
 
@@ -91,27 +93,143 @@ static int begin(CameraWorker &worker)
 {
     CameraEvents events;
     settingsStorage_t settings{};
-    settings.enableMaxValueDisplay = 1;
     worker.start();
     worker.update(1, true, settings, events);
+    assert(events.control == CameraControlState::Pending);
     return acceptRequest("Palettes");
 }
 
 static void cancelControl(bool temperature)
 {
     CameraWorker worker;
-    int peer = begin(worker);
+    const int control = begin(worker);
+    assert(transmit(control, "HTTP/1.1 200 OK\r\nX-Partial: "));
+    int sample = -1;
     if (temperature)
     {
-        assert(transmit(peer, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
-        close(peer);
-        peer = acceptRequest("rulesTemperatureInfo");
+        CameraEvents events;
+        settingsStorage_t settings{};
+        settings.enableMaxValueDisplay = 1;
+        worker.update(1, true, settings, events);
+        sample = acceptRequest("rulesTemperatureInfo");
+        assert(transmit(sample, "HTTP/1.1 200 OK\r\nX-Partial: "));
     }
-    assert(transmit(peer, "HTTP/1.1 200 OK\r\nX-Partial: "));
     const auto start = monotonicMs();
     assert(worker.stop());
     assert(monotonicMs() - start < 350);
-    close(peer);
+    close(control);
+    if (sample >= 0)
+        close(sample);
+}
+
+static void reply(int fd, const std::string &body = {}, bool success = true)
+{
+    const std::string status = success ? "200 OK" : "400 Bad Request";
+    assert(transmit(fd, "HTTP/1.1 " + status + "\r\nContent-Length: " +
+                        std::to_string(body.size()) + "\r\n\r\n" + body));
+    close(fd);
+}
+
+static void independentRequests()
+{
+    CameraWorker worker;
+    CameraEvents events;
+    settingsStorage_t settings{};
+    settings.enableMaxValueDisplay = 1;
+    reply(begin(worker));
+    const int center = acceptRequest("GET /ISAPI/Thermal/channels/1/temperatureCorrect");
+    worker.update(1, true, settings, events, true);
+    const int sample = acceptRequest("rulesTemperatureInfo");
+    // Both responses use cJSON on different owners. The control PUT must
+    // never hold up the next GET, even if the module doesn't acknowledge it.
+    reply(center, R"({"TemperatureCorrect":{"streamOverlay":true}})");
+    reply(sample, R"({"ThermometryRulesTemperatureInfoList":{
+        "ThermometryRulesTemperatureInfo":[{"isFreezedata":true}]}})");
+    std::string request, other;
+    int put = acceptRequest("", &request);
+    int next = acceptRequest("", &other);
+    if (request.find("rulesTemperatureInfo") != std::string::npos)
+    {
+        std::swap(put, next);
+        request.swap(other);
+    }
+    assert(request.find("PUT /ISAPI/Thermal/channels/1/temperatureCorrect") == 0);
+    assert(request.find("\"streamOverlay\":false") != std::string::npos);
+    assert(other.find("rulesTemperatureInfo") != std::string::npos);
+    auto frozen = worker.update(1, true, settings, events, true);
+    assert(frozen.state == TemperatureState::Frozen && frozen.sequence);
+    assert(events.recordingSample.sequence == frozen.sequence && events.control == CameraControlState::Pending);
+    reply(next, R"({"ThermometryRulesTemperatureInfoList":{"ThermometryRulesTemperatureInfo":[{
+        "maxTemperature":45,"minTemperature":-5,"averageTemperature":20,"isFreezedata":false,
+        "MaxTemperaturePoint":{"positionX":1,"positionY":0},"MinTemperaturePoint":{"positionX":0,"positionY":1}}]}})");
+    const int pending = acceptRequest("rulesTemperatureInfo");
+    const auto live = worker.update(1, true, settings, events, true);
+    assert(live.state == TemperatureState::Valid && live.value.minTemperature == -5);
+    assert(events.recordingSample.sequence == live.sequence && live.sequence != frozen.sequence);
+    assert(worker.capture("obsolete", {}));
+    const int photo = acceptRequest("jpegPicWithAppendData");
+
+    // Dropping the session cancels all three requests. A new session that
+    // happens to reuse the ID must start from scratch.
+    const auto start = monotonicMs();
+    worker.update(0, false, settings, events);
+    assert(events.control == CameraControlState::Idle && !events.recordingSample.sequence);
+    for (int peer : {put, pending, photo})
+    {
+        pollfd p{peer, POLLIN, 0};
+        assert(poll(&p, 1, 350) == 1);
+        char byte;
+        assert(recv(peer, &byte, 1, MSG_DONTWAIT) == 0);
+        close(peer);
+    }
+    while (worker.capturePending())
+    {
+        assert(monotonicMs() - start < 450);
+        usleep(1000);
+    }
+    worker.update(1, false, settings, events);
+    assert(events.control == CameraControlState::Pending && events.photoFailed);
+    assert(events.photoError == StorageError::IO && access("obsolete.raw", F_OK) != 0);
+    const int restarted = acceptRequest("Palettes");
+    assert(worker.stop());
+    close(restarted);
+}
+
+static void imageControls()
+{
+    std::thread client([] {
+        CameraUtils camera;
+        assert(!camera.setDigitalNoiceReduce(IR_DNR_MODE_GENERAL, 15, 0));
+        assert(!camera.setDigitalDetailEnhancement(true, 15));
+        camera.initHTTPClient();
+        assert(!camera.setDigitalNoiceReduce(9, 0, 0));
+        assert(!camera.setDigitalNoiceReduce(IR_DNR_MODE_GENERAL, -1, 0));
+        assert(!camera.setDigitalNoiceReduce(IR_DNR_MODE_ADVANCED, 17, 101));
+        assert(!camera.setDigitalDetailEnhancement(true, -1));
+        assert(camera.setDigitalNoiceReduce(IR_DNR_MODE_GENERAL, 37, 0));
+        assert(camera.setDigitalNoiceReduce(IR_DNR_MODE_ADVANCED, 0, 100));
+        assert(!camera.setDigitalNoiceReduce(IR_DNR_MODE_CLOSE, 0, 0));
+        assert(camera.setDigitalDetailEnhancement(true, 64));
+        assert(!camera.setDigitalDetailEnhancement(false, 0));
+    });
+    auto expect = [](const std::string &path, const std::string &body, bool success) {
+        std::string request;
+        const int fd = acceptRequest(("PUT /ISAPI/Image/channels/1/" + path).c_str(), &request);
+        assert(request.find("Content-Type: application/xml\r\n") != std::string::npos);
+        assert(request.substr(request.find("\r\n\r\n") + 4) ==
+               "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" + body);
+        reply(fd, {}, success);
+    };
+    expect("noiseReduce", "<NoiseReduce><mode>general</mode><GeneralMode><generalLevel>37</generalLevel>"
+                          "</GeneralMode></NoiseReduce>", true);
+    expect("noiseReduce", "<NoiseReduce><mode>advanced</mode><AdvancedMode>"
+                          "<FrameNoiseReduceLevel>0</FrameNoiseReduceLevel>"
+                          "<InterFrameNoiseReduceLevel>100</InterFrameNoiseReduceLevel>"
+                          "</AdvancedMode></NoiseReduce>", true);
+    expect("noiseReduce", "<NoiseReduce><mode>close</mode></NoiseReduce>", false);
+    expect("DDE", "<DDE><mode>on</mode><GeneralMode><enhanceLevel>64</enhanceLevel></GeneralMode></DDE>", true);
+    expect("DDE", "<DDE><mode>close</mode></DDE>", false);
+    client.join();
 }
 
 static void deadline(bool temperature)
@@ -184,7 +302,9 @@ static void syntheticCapture()
         std::thread client([=] {
             CameraUtils camera;
             camera.initHTTPClient();
-            assert(camera.readJpegWithExtra("CAP00008") == success);
+            StorageError error = StorageError::Changed;
+            assert(camera.readJpegWithExtra("CAP00008", &error) == success);
+            assert(error == (success ? StorageError::None : StorageError::IO));
         });
         const int peer = acceptRequest("jpegPicWithAppendData");
         assert(transmit(peer, "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; Boundary=\"Test123\"\r\n"
@@ -287,6 +407,10 @@ int main()
     cancelControl(false);
     cancelControl(true);
     puts("PASS shutdown cancels stalled configuration and temperature reads");
+    independentRequests();
+    puts("PASS simultaneous control, temperature and RAW requests, freeze and session cancellation");
+    imageControls();
+    puts("PASS DNR and DDE XML, range checks and rejected HTTP submissions");
     deadline(true);
     deadline(false);
     puts("PASS request deadlines cover trickled response headers and bodies");

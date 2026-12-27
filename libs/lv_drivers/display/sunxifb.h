@@ -37,10 +37,16 @@ extern "C" {
  *      TYPEDEFS
  **********************/
 
+/* Updated by the flush callback. Read on the same LVGL thread. */
+typedef struct {
+    uint64_t flips, cache_failures, blit_failures, pan_failures;
+    uint64_t cpu_fallbacks, dropped;
+} sunxifb_stats_t;
 /**********************
  * GLOBAL PROTOTYPES
  **********************/
 bool sunxifb_init(uint32_t rotated);
+sunxifb_stats_t sunxifb_get_stats(void);
 void sunxifb_exit(void);
 void sunxifb_flush(lv_disp_drv_t * drv, const lv_area_t * area, lv_color_t * color_p);
 void sunxifb_get_sizes(uint32_t *width, uint32_t *height);

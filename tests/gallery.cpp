@@ -54,8 +54,8 @@ static bool removeCapture(int id)
 
 static void checkAllocation(const std::string &dir, int id)
 {
-    const char *path = allocateNewFilename();
-    assert(path && dir + "/" + name(id) == path);
+    const auto target = allocateCaptureTarget();
+    assert(target && target.directoryFd() >= 0 && dir + "/" + name(id) == target.base);
 }
 
 static void fileTests(const std::string &dir)
@@ -142,10 +142,15 @@ static void fileTests(const std::string &dir)
     createFile("album/CAP00012.jpeg");
     assert(readFiles("album"));
     const auto oldAlbum = snapshot(12, "album");
+    const auto queued = allocateCaptureTarget();
+    assert(queued && queued.current() && queued.base == "album/CAP00013");
     assert(oldAlbum.id == 12);
     assert(beginGalleryScan("album") && scanGalleryBatch(1) == GalleryScan::Reading);
     assert(rename("album", "previous") == 0 && mkdir("album", 0700) == 0);
     createFile("album/CAP00012.jpeg");
+    StorageError error;
+    assert(!queued.current() && !writePhoto(queued, "jpeg", 4, &error) && error == StorageError::Changed);
+    assert(access("album/CAP00013.jpeg", F_OK) != 0 && access("previous/CAP00013.jpeg", F_OK) != 0);
     assert(scanGalleryBatch(32) == GalleryScan::Failed && !galleryIndexBusy());
     assert(!deleteGalleryCapture(oldAlbum));
     assert(!allocateNewFilename() && galleryIndexBusy());

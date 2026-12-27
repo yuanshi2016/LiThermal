@@ -376,7 +376,7 @@ static void comparePhotos()
     save("CAP00041.raw", rawPlane(20.25f));
     openStill(41);
     press(2);
-    assert(review.visible() && !review.baseline());
+    assert(review.visible() && !review.baseline() && galleryCoversPreview());
     press(3);
     turnRight(2);
     assert(thermal::panelRegion().x == 66);
@@ -395,7 +395,7 @@ static void comparePhotos()
     assert(!review.visible() && fullscreen);
     back();
     back();
-    assert(current_mode == MODE_MAINPAGE && review.baseline());
+    assert(current_mode == MODE_MAINPAGE && review.baseline() && !galleryCoversPreview());
 
     save("CAP00042.jpeg", jpeg(96));
     save("CAP00042.raw", rawPlane(27.75f));

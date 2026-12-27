@@ -5,6 +5,18 @@
 // longer transport timeout, which tears down the entire RTSP connection.
 constexpr uint64_t PreviewTimeoutMs = 250;
 
+// Cumulative while enabled. Divide each time by its corresponding count.
+// Delivery spans decode completion through poll(), including conversion and
+// queueing. It cannot measure sensor exposure, network or physical LCD latency.
+struct VideoStats
+{
+    bool enabled = false;
+    uint64_t decoded = 0, converted = 0, skipped = 0;
+    uint64_t delivered = 0, replaced = 0, reconnects = 0;
+    uint64_t decodeUs = 0, convertUs = 0, deliveryUs = 0;
+    uint64_t maxDecodeUs = 0, maxConvertUs = 0, maxDeliveryUs = 0;
+};
+
 struct VideoStatus
 {
     uint32_t session; // Zero until the first successfully decoded frame.
@@ -13,6 +25,7 @@ struct VideoStatus
     uint64_t frameMs;
     uint64_t continuousSinceMs;
     RecordState stoppingError = RecordState::Idle;
+    StorageInfo storage{};
 
     RecordState recordingDisplay() const
     {
@@ -22,7 +35,7 @@ struct VideoStatus
 
     bool fresh(uint64_t now) const
     {
-        return session && now - frameMs < PreviewTimeoutMs;
+        return session && frameMs && now - frameMs < PreviewTimeoutMs;
     }
 };
 
@@ -32,7 +45,13 @@ public:
     void start(const std::string &url);
     bool stop();
     VideoStatus poll();
-    bool startRecording(const char *base);
+    // Hiding stops BGRA conversion and display handoff only. Sessions and
+    // recordings remain live. Repeated calls with the same value are cheap.
+    void setPreviewVisible(bool visible);
+    void setStatsEnabled(bool enabled);
+    VideoStats stats();
+    void watchStorage(const char *directory) { recorder.watchStorage(directory); }
+    bool startRecording(const CaptureTarget &base);
     void stopRecording();
 
 private:
@@ -42,7 +61,12 @@ private:
     VideoRecorder recorder;
     uint32_t session = 0;
     uint32_t generation = 0;
-    uint64_t frameMs = 0, continuousSinceMs = 0;
+    uint64_t lastDecodedMs = 0, frameMs = 0, continuousSinceMs = 0;
+    // Odd preview epochs are hidden. Reject work crossing even a hide/show
+    // cycle that happens entirely during a single conversion.
+    std::atomic<unsigned> previewEpoch{0}, statsEpoch{0};
+    VideoStats counters;
+    uint64_t pendingSinceUs = 0;
     // The decoder writes into its own slot without holding the UI lock.
     // If a frame is still pending, it is replaced, never the displayed slot.
     alignas(32) uint8_t buffers[3][PreviewBytes + AV_INPUT_BUFFER_PADDING_SIZE] = {};

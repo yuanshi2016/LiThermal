@@ -1,4 +1,5 @@
 #pragma once
+#include "utils/mediaFile.h"
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -66,9 +67,8 @@ class CameraUtils
 {
 public:
     CameraUtils() = default;
-    // The control worker cancels on shutdown. The save worker keeps the
-    // normal request deadline so an accepted RAW photo can still complete.
-    explicit CameraUtils(const std::atomic<bool> &running) : active(&running) {}
+    // The owner keeps this flag alive for the lifetime of its client.
+    explicit CameraUtils(const std::atomic<bool> &enabled) : active(&enabled) {}
     CameraUtils(const CameraUtils &) = delete;
     CameraUtils &operator=(const CameraUtils &) = delete;
     bool checkCameraConnection();
@@ -77,9 +77,9 @@ public:
     void initHTTPClient();
     TemperatureSample getTemperature();
     bool setColorPalette(int palette);
-    void setDigitalNoiceReduce(int mode, int frameLevel, int interFrameLevel);
-    void setDigitalDetailEnhancement(bool en, int level);
-    bool readJpegWithExtra(const std::string &base);
+    bool setDigitalNoiceReduce(int mode, int frameLevel, int interFrameLevel);
+    bool setDigitalDetailEnhancement(bool en, int level);
+    bool readJpegWithExtra(const CaptureTarget &base, StorageError *error = nullptr);
     bool setCenterMeasure(bool en);
     bool calibrateManually();
     bool set4117Cursor(bool min, bool max);

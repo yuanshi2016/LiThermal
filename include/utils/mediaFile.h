@@ -1,29 +1,67 @@
 #pragma once
+#include <memory>
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
 #include <sys/stat.h>
 
-// A host can move or replace a capture over MTP while a write is pending.
-// Check the directory entry again before reporting success or rolling back.
+enum class StorageError { None, Full, ReadOnly, Changed, IO };
+
+// Leave room for directory updates and for finishing an existing capture.
+constexpr uint64_t StorageReserveBytes = 2 * 1024 * 1024;
+
+struct StorageInfo
+{
+    StorageError error = StorageError::None;
+    uint64_t availableBytes = 0;
+    uint64_t remainingSeconds = 0;
+    uint64_t checkedMs = 0; // Monotonic time. Zero until the first sample.
+    bool estimateValid = false;
+};
+
+// Do not follow symlinks, even in intermediate components. Caller closes the fd.
+int openStorageDirectory(const char *path);
+StorageError storageError(int code);
+StorageInfo storageInfo(int directoryFd);
+StorageInfo storageInfo(const char *directory);
+bool syncStorage(int fd, StorageError &error, bool directory = false);
+
+// A reservation carries the actual gallery directory across asynchronous
+// downloads, encoding and recording. Copies share a single read-only handle.
+struct CaptureTarget
+{
+    std::string base;
+    CaptureTarget() = default;
+    CaptureTarget(const char *name) : base(name ? name : "") {}
+    CaptureTarget(const std::string &name) : base(name) {}
+    bool empty() const { return base.empty(); }
+    explicit operator bool() const { return !empty(); }
+    bool pin(int fd); // Takes ownership, including on failure.
+    int directoryFd() const;
+    bool current() const;
+    std::string leaf(const char *extension) const;
+    bool absent(const char *extension) const;
+    StorageError prepare(uint64_t required, StorageInfo *space = nullptr);
+
+private:
+    struct Folder;
+    std::shared_ptr<const Folder> folder;
+};
+
 struct MediaIdentity
 {
     struct stat file{};
-    bool remember(int fd)
-    {
-        return fstat(fd, &file) == 0 && S_ISREG(file.st_mode);
-    }
-
-    bool matches(const std::string &path, int64_t expectedSize = -1) const
-    {
-        struct stat current{};
-        return S_ISREG(file.st_mode) && lstat(path.c_str(), &current) == 0 &&
-               S_ISREG(current.st_mode) && current.st_dev == file.st_dev && current.st_ino == file.st_ino &&
-               (expectedSize < 0 || current.st_size == expectedSize);
-    }
+    bool remember(int fd, int64_t size);
+    bool matchesDescriptor(int fd) const;
+    bool matches(int dir, const std::string &name) const;
+    bool verify(int dir, const std::string &name, const void *data, size_t size) const;
+    void rollback(int dir, const std::string &name, const void *data, size_t size) const;
 };
 
-// Never truncate an existing capture.
+bool mediaBytesMatch(int fd, int64_t offset, const void *data, size_t size);
+bool writeMediaPart(int dir, const std::string &name, const void *data, size_t size,
+                    MediaIdentity &identity, StorageError &error);
 bool writeNewFile(const std::string &path, const void *data, size_t size);
-bool writeNewFile(const std::string &path, const void *data, size_t size, MediaIdentity &identity);
-bool writeCapturePair(const std::string &base, const std::string &raw, const std::string &jpeg);
+bool writePhoto(const CaptureTarget &target, const void *jpeg, size_t size, StorageError *error = nullptr);
+bool writeCapturePair(const CaptureTarget &target, const std::string &raw, const std::string &jpeg,
+                      StorageError *error = nullptr);

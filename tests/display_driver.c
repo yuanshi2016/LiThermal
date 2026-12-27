@@ -43,12 +43,15 @@ enum { FB_FD = 0, WIDTH = 320, HEIGHT = 240 };
 static lv_color_t pages[2][HEIGHT][WIDTH], rotation[HEIGHT][WIDTH];
 enum fault {
     OK, OPEN_FB, FIXED_INFO, VARIABLE_INFO, NO_WIDTH, NO_HEIGHT, NO_STRIDE,
-    SHORT_STRIDE, SHORT_PAGE, PACKED_24, RGB_565, MAP_FB, OPEN_G2D, OPEN_ION, ALLOC_ROTATION, GET_PHYSICAL
+    SHORT_STRIDE, SHORT_PAGE, BAD_XOFFSET, BAD_YOFFSET, PACKED_24, RGB_565,
+    MAP_FB, OPEN_G2D, OPEN_ION, ALLOC_ROTATION, GET_PHYSICAL
 };
 static struct {
     enum fault fault;
     bool injected, opened, cache, mapped, g2d, ion, allocated;
-    unsigned syncs, blits, pans;
+    bool single, reject_cache, applied_on_error, unreadable, wrong_geometry;
+    unsigned visible, syncs, blits, pans, pan_calls, cache_calls;
+    unsigned fail_cache, fail_blit, fail_pan, fail_after_blit;
 } board;
 
 static bool fail_at(enum fault fault)
@@ -94,23 +97,45 @@ static int fake_ioctl(int fd, unsigned long request, void *arg)
         break;
     }
     case FBIOGET_VSCREENINFO:
-        if (fail_at(VARIABLE_INFO))
+        if (fail_at(VARIABLE_INFO) || board.unreadable)
             return -1;
         *(struct fb_var_screeninfo *)arg = (struct fb_var_screeninfo){
             .xres = fail_at(NO_WIDTH) ? 0 : WIDTH, .yres = fail_at(NO_HEIGHT) ? 0 : HEIGHT,
-            .xres_virtual = WIDTH, .yres_virtual = HEIGHT * 2,
+            .xres_virtual = WIDTH, .yres_virtual = board.single ? HEIGHT : HEIGHT * 2,
+            .xoffset = fail_at(BAD_XOFFSET) ? 1 : 0,
+            .yoffset = fail_at(BAD_YOFFSET) ? 2 * HEIGHT :
+                       board.wrong_geometry ? 1 : board.visible * HEIGHT,
             .bits_per_pixel = fail_at(PACKED_24) ? 24 : (fail_at(RGB_565) ? 16 : 32)
         };
         break;
     case FBIO_ENABLE_CACHE:
+        if (board.reject_cache && *(uintptr_t *)arg) {
+            errno = ENOTTY;
+            return -1;
+        }
         board.cache = *(uintptr_t *)arg != 0;
         break;
     case FBIO_CACHE_SYNC:
         assert(board.mapped && board.cache && ((uintptr_t *)arg)[1] == sizeof(pages[0]));
+        assert(((uintptr_t *)arg)[0] == (uintptr_t)pages[board.visible ^ sunxifb_get_dbuf_en()]);
+        ++board.cache_calls;
+        if (board.fail_cache) {
+            --board.fail_cache;
+            errno = EIO;
+            return -1;
+        }
         break;
     case FBIOPAN_DISPLAY:
-        assert(board.blits == board.pans + 1);
-        assert(((struct fb_var_screeninfo *)arg)->yoffset == (1 - board.pans % 2) * HEIGHT);
+        assert(((struct fb_var_screeninfo *)arg)->yoffset == (1 - board.visible) * HEIGHT);
+        ++board.pan_calls;
+        if (board.fail_pan) {
+            --board.fail_pan;
+            if (board.applied_on_error)
+                board.visible ^= 1;
+            errno = EIO;
+            return -1;
+        }
+        board.visible ^= 1;
         ++board.pans;
         break;
     default:
@@ -196,10 +221,25 @@ int sunxifb_g2d_blit_to_fb(uintptr_t src, uint32_t sw, uint32_t sh,
     assert(board.g2d && board.mapped && board.syncs == board.blits + 1);
     assert(src == (uintptr_t)rotation && sw == WIDTH && sh == HEIGHT);
     assert(dst == (uintptr_t)pages && dw == WIDTH && dh == HEIGHT * 2);
-    assert(!sx && !sy && !dx && scw == WIDTH && sch == HEIGHT && angle == G2D_ROT_0);
-    assert(dcw == WIDTH && dch == HEIGHT && dy == (1 - board.blits % 2) * HEIGHT);
-    memcpy(pages[dy / HEIGHT], rotation, sizeof(rotation));
+    assert(!sx && !sy && !dx && scw == WIDTH && sch == HEIGHT);
+    assert(dcw == WIDTH && dch == HEIGHT && dy == (board.visible ^ sunxifb_get_dbuf_en()) * HEIGHT);
     ++board.blits;
+    if (board.fail_blit) {
+        --board.fail_blit;
+        /* Simulate a torn DMA transfer, including damage outside the dirty area. */
+        memset(pages[dy / HEIGHT], 0xaa, sizeof(rotation) / 2);
+        board.fail_cache = board.fail_after_blit;
+        errno = EIO;
+        return -1;
+    }
+    if (angle == G2D_ROT_0)
+        memcpy(pages[dy / HEIGHT], rotation, sizeof(rotation));
+    else {
+        assert(angle == G2D_ROT_180);
+        for (int y = 0; y < HEIGHT; ++y)
+            for (int x = 0; x < WIDTH; ++x)
+                pages[dy / HEIGHT][HEIGHT - y - 1][WIDTH - x - 1] = rotation[y][x];
+    }
     return 0;
 }
 
@@ -235,6 +275,7 @@ static void check_frames(void)
 
 static void run_case(enum fault fault)
 {
+    memset(&board, 0, sizeof(board));
     board.fault = fault;
     board.injected = false;
     board.syncs = board.blits = board.pans = 0;
@@ -248,6 +289,142 @@ static void run_case(enum fault fault)
     sunxifb_exit(); /* Repeated cleanup must not close or unmap stale resources. */
 }
 
+static void update_pixel(int x, uint32_t color)
+{
+    lv_disp_draw_buf_t buf = {.flushing = 1, .flushing_last = 1};
+    lv_disp_drv_t driver = {.draw_buf = &buf};
+    lv_area_t area = {x, 1, x, 1};
+    lv_color_t pixel = {.full = color};
+    sunxifb_flush(&driver, &area, &pixel);
+    assert(!buf.flushing && !buf.flushing_last);
+}
+
+static void clipped_updates(void)
+{
+    memset(&board, 0, sizeof(board));
+    assert(sunxifb_init(LV_DISP_ROT_NONE));
+    lv_disp_draw_buf_t buf = {.flushing = 1};
+    lv_disp_drv_t driver = {.draw_buf = &buf};
+    lv_color_t pixels[12];
+    for (unsigned i = 0; i < 12; ++i)
+        pixels[i].full = 100 + i;
+    const lv_area_t first = {-1, -1, 2, 1}, last = {WIDTH - 2, HEIGHT - 2, WIDTH + 1, HEIGHT};
+    sunxifb_flush(&driver, &first, pixels);
+    assert(!buf.flushing && !board.pans);
+    buf.flushing = buf.flushing_last = 1;
+    sunxifb_flush(&driver, &last, pixels);
+    assert(!buf.flushing && board.pans == 1);
+    assert(pages[1][0][0].full == 105 && pages[1][1][2].full == 111);
+    assert(pages[1][HEIGHT - 2][WIDTH - 2].full == 100);
+    assert(pages[1][HEIGHT - 1][WIDTH - 1].full == 105);
+    sunxifb_exit();
+    puts("PASS clipped dirty rectangles preserve source stride");
+}
+
+static void transfer_failures(void)
+{
+    memset(&board, 0, sizeof(board));
+    board.visible = 1;
+    assert(sunxifb_init(LV_DISP_ROT_NONE));
+    update_pixel(0, 0x12345678);
+    assert(board.visible == 0 && board.pans == 1);
+    board.fail_blit = 1;
+    update_pixel(1, 0x23456789);
+    assert(board.visible == 1 && board.pans == 2);
+    assert(!memcmp(pages[1], rotation, sizeof(rotation)));
+    assert(sunxifb_get_stats().cpu_fallbacks == 1 && sunxifb_get_stats().blit_failures == 1);
+
+    board.fail_cache = 2;
+    update_pixel(2, 0x3456789a);
+    assert(board.blits == 2 && board.pans == 2 && pages[1][1][2].full == 0);
+    board.fail_cache = 1; /* The bounded retry succeeds. */
+    update_pixel(3, 0x456789ab);
+    assert(board.blits == 3 && board.pans == 3 && !memcmp(pages[0], rotation, sizeof(rotation)));
+
+    board.fail_blit = 1;
+    board.fail_after_blit = 2; /* Do not flip an unsynchronized CPU fallback. */
+    update_pixel(4, 0x56789abc);
+    assert(board.visible == 0 && board.pans == 3 && pages[0][1][4].full == 0);
+    update_pixel(5, 0x6789abcd);
+    assert(board.visible == 1 && !memcmp(pages[1], rotation, sizeof(rotation)));
+    const sunxifb_stats_t summary = sunxifb_get_stats();
+    assert(summary.flips == 4 && summary.dropped == 2 && summary.cache_failures == 5);
+    assert(summary.blit_failures == 2 && summary.cpu_fallbacks == 1);
+    sunxifb_exit();
+    puts("PASS torn G2D copy, coherent CPU fallback and failed cache sync recovery");
+}
+
+static void pan_failures(void)
+{
+    memset(&board, 0, sizeof(board));
+    assert(sunxifb_init(LV_DISP_ROT_NONE));
+    update_pixel(0, 11);
+    board.fail_pan = 2;
+    update_pixel(1, 22);
+    assert(board.visible == 1 && board.pan_calls == 3 && board.pans == 1);
+    assert(pages[1][1][1].full == 0);
+    board.fail_pan = 1;
+    update_pixel(2, 33);
+    assert(board.visible == 0 && board.pan_calls == 5 && !memcmp(pages[0], rotation, sizeof(rotation)));
+
+    board.fail_pan = 1;
+    board.applied_on_error = true;
+    update_pixel(3, 44);
+    assert(board.visible == 1 && board.pan_calls == 6 && sunxifb_get_stats().flips == 3);
+    board.fail_pan = 1;
+    board.unreadable = true;
+    update_pixel(4, 55);
+    assert(board.visible == 0 && board.pan_calls == 7);
+    const unsigned before = board.blits;
+    update_pixel(5, 66);
+    board.unreadable = false;
+    board.wrong_geometry = true;
+    update_pixel(6, 77);
+    assert(board.blits == before && board.pan_calls == 7 && pages[0][1][5].full == 0);
+    board.wrong_geometry = false;
+    update_pixel(7, 88);
+    assert(board.visible == 1 && board.pan_calls == 8 && !memcmp(pages[1], rotation, sizeof(rotation)));
+    assert(sunxifb_get_stats().pan_failures == 5 && sunxifb_get_stats().dropped == 4);
+    sunxifb_exit();
+    puts("PASS pan retry, ambiguous front page, invalid readback and recovery");
+}
+
+static void buffer_modes(void)
+{
+    memset(&board, 0, sizeof(board));
+    board.single = true;
+    assert(sunxifb_init(LV_DISP_ROT_NONE));
+    assert(!board.cache && !board.g2d && !sunxifb_get_dbuf_en());
+    update_pixel(0, 123);
+    assert(!board.pans && pages[0][1][0].full == 123);
+    sunxifb_exit();
+
+    memset(&board, 0, sizeof(board));
+    board.reject_cache = true;
+    assert(sunxifb_init(LV_DISP_ROT_NONE));
+    lv_disp_draw_buf_t buf = {.flushing = 1};
+    lv_disp_drv_t driver = {.draw_buf = &buf};
+    assert(sunxifb_set_dbuf_en(&driver, false) == -2);
+    buf.flushing = 0;
+    assert(sunxifb_set_dbuf_en(&driver, false) == 0);
+    update_pixel(0, 42);
+    assert(!board.pans && pages[0][1][0].full == 42);
+    assert(sunxifb_set_dbuf_en(&driver, true) == 0 && !board.pans);
+    update_pixel(1, 43);
+    assert(board.pans == 1 && board.cache_calls == 0 && !memcmp(pages[1], rotation, sizeof(rotation)));
+    sunxifb_exit();
+
+    memset(&board, 0, sizeof(board));
+    assert(sunxifb_init(LV_DISP_ROT_180));
+    board.fail_blit = 1;
+    update_pixel(0, 1234);
+    assert(board.pans == 0 && sunxifb_get_stats().dropped == 1);
+    update_pixel(1, 4321);
+    assert(board.pans == 1 && pages[1][HEIGHT - 2][WIDTH - 1].full == 1234);
+    sunxifb_exit();
+    puts("PASS direct page, cache unavailable, live mode change and rotation failure");
+}
+
 int main(void)
 {
     for (enum fault fault = OPEN_FB; fault <= GET_PHYSICAL; ++fault)
@@ -255,6 +432,10 @@ int main(void)
     run_case(OK);
     run_case(MAP_FB); /* No stale mapping after a successful run. */
     run_case(OK);
+    clipped_updates();
+    transfer_failures();
+    pan_failures();
+    buffer_modes();
     puts("Display driver failure cleanup and double-buffer flush passed");
     return 0;
 }

@@ -191,22 +191,9 @@ int sunxifb_g2d_blit_to_fb(uintptr_t src_buf, uint32_t src_w, uint32_t src_h,
             info.dst_image_h.clip_rect.h);
 #endif /* LV_USE_SUNXIFB_DEBUG */
 
-    if (ioctl(g_g2dfd, G2D_CMD_BITBLT_H, (uintptr_t)(&info)) < 0) {
-        perror("Error: sunxifb_g2d_blit_to_fb G2D_CMD_BITBLT_H failed");
-        printf(
-                "sunxifb_g2d_blit_to_fb src[phy=%p format=%d alpha=%d wh=[%d %d] clip=[%d %d %d %d]] "
-                        "dst=[phy=%p format=%d wh=[%d %d] clip=[%d %d %d %d]]\n",
-                (void*) info.src_image_h.laddr[0], info.src_image_h.format,
-                info.src_image_h.alpha, info.src_image_h.width,
-                info.src_image_h.height, info.src_image_h.clip_rect.x,
-                info.src_image_h.clip_rect.y, info.src_image_h.clip_rect.w,
-                info.src_image_h.clip_rect.h, (void*) info.dst_image_h.laddr[0],
-                info.dst_image_h.format, info.dst_image_h.width,
-                info.dst_image_h.height, info.dst_image_h.clip_rect.x,
-                info.dst_image_h.clip_rect.y, info.dst_image_h.clip_rect.w,
-                info.dst_image_h.clip_rect.h);
+    /* The framebuffer owner counts failures and rate-limits diagnostics. */
+    if (ioctl(g_g2dfd, G2D_CMD_BITBLT_H, (uintptr_t)(&info)) < 0)
         return -1;
-    }
     return 0;
 }
 

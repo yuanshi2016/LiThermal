@@ -1,64 +1,375 @@
 #include "utils/mediaFile.h"
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cstring>
 #include <fcntl.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
-bool writeNewFile(const std::string &path, const void *data, size_t size, MediaIdentity &identity)
+namespace
 {
-    if (!data || !size)
-        return false;
-    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
-    if (fd < 0)
-        return false;
-    if (!identity.remember(fd))
+std::string parentName(const std::string &path)
+{
+    const auto slash = path.rfind('/');
+    return slash == std::string::npos ? "." : path.substr(0, slash ? slash : 1);
+}
+
+bool validLeaf(const std::string &name)
+{
+    return !name.empty() && name != "." && name != ".." && name.size() <= NAME_MAX &&
+           name.find('/') == std::string::npos && name.find('\0') == std::string::npos;
+}
+
+bool sameFile(const struct stat &a, const struct stat &b)
+{
+    return S_ISREG(a.st_mode) && a.st_mode == b.st_mode && a.st_dev == b.st_dev && a.st_ino == b.st_ino &&
+           a.st_nlink == 1 && b.st_nlink == 1 && a.st_size == b.st_size &&
+           a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
+           a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
+}
+} // namespace
+
+int openStorageDirectory(const char *path)
+{
+    if (!path || !*path)
     {
+        errno = EINVAL;
+        return -1;
+    }
+    // O_NOFOLLOW alone only protects the last component (and not a trailing slash).
+    constexpr int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    int dir = open(*path == '/' ? "/" : ".", flags);
+    while (dir >= 0 && *path)
+    {
+        path += strspn(path, "/");
+        const auto len = strcspn(path, "/");
+        if (!len)
+            break;
+        if (len > NAME_MAX || (len == 2 && path[0] == '.' && path[1] == '.'))
+        {
+            close(dir);
+            errno = EINVAL;
+            return -1;
+        }
+        char component[NAME_MAX + 1];
+        memcpy(component, path, len);
+        component[len] = '\0';
+        const int child = openat(dir, component, flags);
+        const int error = errno;
+        close(dir);
+        if (child < 0)
+            errno = error;
+        dir = child;
+        path += len;
+    }
+    return dir;
+}
+
+StorageError storageError(int code)
+{
+    switch (code)
+    {
+    case ENOSPC:
+    case EDQUOT:
+    case EFBIG:
+        return StorageError::Full;
+    case EROFS:
+    case EPERM:
+    case EACCES:
+        return StorageError::ReadOnly;
+    case EEXIST:
+    case ELOOP:
+    case ESTALE:
+        return StorageError::Changed;
+    default:
+        return StorageError::IO;
+    }
+}
+
+StorageInfo storageInfo(int directoryFd)
+{
+    using namespace std::chrono;
+    StorageInfo result;
+    struct statvfs fs{};
+    if (directoryFd < 0 || fstatvfs(directoryFd, &fs) != 0)
+        result.error = storageError(errno);
+    else
+    {
+        const uint64_t unit = fs.f_frsize ? fs.f_frsize : fs.f_bsize;
+        if (!unit || fs.f_bavail > UINT64_MAX / unit)
+            result.error = StorageError::IO;
+        else
+        {
+            result.availableBytes = fs.f_bavail * unit;
+            if (fs.f_flag & ST_RDONLY)
+                result.error = StorageError::ReadOnly;
+            else if (result.availableBytes <= StorageReserveBytes)
+                result.error = StorageError::Full;
+        }
+    }
+    result.checkedMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    return result;
+}
+
+StorageInfo storageInfo(const char *directory)
+{
+    int fd = openStorageDirectory(directory);
+    const auto result = storageInfo(fd);
+    if (fd >= 0)
         close(fd);
+    return result;
+}
+
+bool syncStorage(int fd, StorageError &error, bool directory)
+{
+    while (fsync(fd) != 0)
+    {
+        if (errno == EINTR)
+            continue;
+        if (directory && (errno == EINVAL || errno == EOPNOTSUPP))
+            return true; // Some FAT implementations lack directory fsync.
+        error = storageError(errno);
         return false;
     }
-    const auto expected = static_cast<int64_t>(size);
-    const char *p = static_cast<const char *>(data);
+    return true;
+}
+
+struct CaptureTarget::Folder
+{
+    const int fd;
+    const std::string original, parent;
+    Folder(int fd, const std::string &base) : fd(fd), original(base), parent(parentName(base)) {}
+    ~Folder() { close(fd); }
+};
+
+bool CaptureTarget::pin(int fd)
+{
+    if (fd < 0)
+        return false;
+    try
+    {
+        folder = std::make_shared<Folder>(fd, base);
+        return true;
+    }
+    catch (const std::bad_alloc &)
+    {
+        close(fd);
+        errno = ENOMEM;
+        return false;
+    }
+}
+
+int CaptureTarget::directoryFd() const
+{
+    return folder ? folder->fd : -1;
+}
+
+std::string CaptureTarget::leaf(const char *extension) const
+{
+    return base.substr(base.rfind('/') + 1) + extension;
+}
+
+bool CaptureTarget::current() const
+{
+    if (!folder || base != folder->original)
+        return false;
+    const int fd = openStorageDirectory(folder->parent.c_str());
+    if (fd < 0)
+        return false;
+    struct stat a, b;
+    const bool ok = fstat(fd, &a) == 0 && fstat(folder->fd, &b) == 0 &&
+                    a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    close(fd);
+    return ok;
+}
+
+bool CaptureTarget::absent(const char *extension) const
+{
+    struct stat info;
+    return fstatat(directoryFd(), leaf(extension).c_str(), &info, AT_SYMLINK_NOFOLLOW) < 0 &&
+           errno == ENOENT;
+}
+
+StorageError CaptureTarget::prepare(uint64_t required, StorageInfo *space)
+{
+    if (base.find('\0') != std::string::npos || !validLeaf(leaf("")))
+        return StorageError::IO;
+    if (!folder && !pin(openStorageDirectory(parentName(base).c_str())))
+        return storageError(errno);
+    if (!current() || !absent(".jpeg") || !absent(".mjpeg") || !absent(".raw"))
+        return StorageError::Changed;
+    const auto info = storageInfo(directoryFd());
+    if (space)
+        *space = info;
+    if (info.error != StorageError::None)
+        return info.error;
+    return required > info.availableBytes - StorageReserveBytes ? StorageError::Full : StorageError::None;
+}
+
+bool MediaIdentity::remember(int fd, int64_t size)
+{
+    struct stat current;
+    if (fstat(fd, &current) != 0 || !S_ISREG(current.st_mode) || current.st_nlink != 1 ||
+        current.st_size != size)
+        return false;
+    file = current;
+    return true;
+}
+
+bool MediaIdentity::matches(int dir, const std::string &name) const
+{
+    struct stat current;
+    return S_ISREG(file.st_mode) && validLeaf(name) &&
+           fstatat(dir, name.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 && sameFile(file, current);
+}
+
+bool MediaIdentity::matchesDescriptor(int fd) const
+{
+    struct stat actual;
+    return fstat(fd, &actual) == 0 && sameFile(file, actual);
+}
+
+bool mediaBytesMatch(int fd, int64_t offset, const void *data, size_t size)
+{
+    if (offset < 0 || (!data && size))
+        return false;
+    const auto *expected = static_cast<const unsigned char *>(data);
+    unsigned char bytes[4096];
     while (size)
     {
-        ssize_t n = write(fd, p, size);
+        const auto n = pread(fd, bytes, std::min(size, sizeof(bytes)), offset);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0 || memcmp(bytes, expected, n) != 0)
+            return false;
+        expected += n;
+        offset += n;
+        size -= n;
+    }
+    return true;
+}
+
+bool MediaIdentity::verify(int dir, const std::string &name, const void *data, size_t size) const
+{
+    if (file.st_size != static_cast<int64_t>(size) || !matches(dir, name))
+        return false;
+    const int fd = openat(dir, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    const bool ok = matchesDescriptor(fd) && mediaBytesMatch(fd, 0, data, size);
+    return close(fd) == 0 && ok && matches(dir, name);
+}
+
+void MediaIdentity::rollback(int dir, const std::string &name, const void *data, size_t size) const
+{
+    if (verify(dir, name, data, size) && unlinkat(dir, name.c_str(), 0) == 0)
+    {
+        StorageError ignored;
+        syncStorage(dir, ignored, true);
+    }
+}
+
+bool writeMediaPart(int dir, const std::string &name, const void *data, size_t size,
+                    MediaIdentity &identity, StorageError &error)
+{
+    identity = {};
+    if (!data || !size || !validLeaf(name))
+    {
+        error = StorageError::IO;
+        return false;
+    }
+    const int fd = openat(dir, name.c_str(), O_RDWR | O_APPEND | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0)
+    {
+        error = storageError(errno);
+        return false;
+    }
+    const auto *bytes = static_cast<const unsigned char *>(data);
+    size_t written = 0;
+    while (written < size)
+    {
+        const auto n = write(fd, bytes + written, size - written);
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)
+        {
+            error = n < 0 ? storageError(errno) : StorageError::IO;
             break;
-        p += n;
-        size -= n;
+        }
+        written += n;
     }
-    bool ok = !size && fsync(fd) == 0;
-    if (close(fd) != 0)
+    bool ok = written == size && syncStorage(fd, error);
+    // The descriptor can still name an inode edited in place by the host.
+    // Only an exact match of our accepted prefix authorizes cleanup.
+    MediaIdentity mark;
+    const bool verified = mark.remember(fd, written) && mediaBytesMatch(fd, 0, data, written);
+    if (close(fd) != 0 && ok)
+    {
+        error = storageError(errno);
         ok = false;
-    if (ok && identity.matches(path, expected))
-        return true;
-    if (identity.matches(path))
-        unlink(path.c_str());
-    return false;
+    }
+    if (!verified || !mark.matches(dir, name))
+    {
+        if (ok)
+            error = StorageError::Changed;
+        return false;
+    }
+    if (!ok)
+    {
+        mark.rollback(dir, name, data, written);
+        return false;
+    }
+    identity = mark;
+    return true;
+}
+
+static StorageError savePhoto(CaptureTarget target, const void *jpeg, size_t size, const std::string *raw,
+                              const char *extension)
+{
+    if (!jpeg || !size || (raw && (raw->empty() || raw->size() > UINT64_MAX - size)))
+        return StorageError::IO;
+    StorageError error = target.prepare(static_cast<uint64_t>(size) + (raw ? raw->size() : 0));
+    if (error != StorageError::None)
+        return error;
+    const int dir = target.directoryFd();
+    const auto rawName = target.leaf(".raw");
+    const auto jpegName = target.leaf(extension);
+    MediaIdentity rawId, jpegId;
+    if (raw && !writeMediaPart(dir, rawName, raw->data(), raw->size(), rawId, error))
+        return error;
+    if (target.current() && writeMediaPart(dir, jpegName, jpeg, size, jpegId, error) &&
+        syncStorage(dir, error, true) && target.current() &&
+        target.absent(".mjpeg") && (raw ? rawId.verify(dir, rawName, raw->data(), raw->size()) :
+                                        target.absent(".raw")) &&
+        jpegId.verify(dir, jpegName, jpeg, size))
+        return StorageError::None;
+
+    jpegId.rollback(dir, jpegName, jpeg, size);
+    if (raw)
+        rawId.rollback(dir, rawName, raw->data(), raw->size());
+    return error == StorageError::None ? StorageError::Changed : error;
 }
 
 bool writeNewFile(const std::string &path, const void *data, size_t size)
 {
-    MediaIdentity identity;
-    return writeNewFile(path, data, size, identity);
+    return savePhoto(path, data, size, nullptr, "") == StorageError::None;
 }
 
-bool writeCapturePair(const std::string &base, const std::string &raw, const std::string &jpeg)
+bool writePhoto(const CaptureTarget &target, const void *jpeg, size_t size, StorageError *error)
 {
-    MediaIdentity rawId, jpegId;
-    const auto rawPath = base + ".raw";
-    const auto jpegPath = base + ".jpeg";
-    if (!writeNewFile(rawPath, raw.data(), raw.size(), rawId))
-        return false;
-    if (!writeNewFile(jpegPath, jpeg.data(), jpeg.size(), jpegId))
-    {
-        if (rawId.matches(rawPath))
-            unlink(rawPath.c_str());
-        return false;
-    }
-    if (rawId.matches(rawPath, raw.size()))
-        return true;
-    if (jpegId.matches(jpegPath))
-        unlink(jpegPath.c_str());
-    return false;
+    const auto result = savePhoto(target, jpeg, size, nullptr, ".jpeg");
+    if (error)
+        *error = result;
+    return result == StorageError::None;
+}
+
+bool writeCapturePair(const CaptureTarget &target, const std::string &raw, const std::string &jpeg,
+                      StorageError *error)
+{
+    const auto result = savePhoto(target, jpeg.data(), jpeg.size(), &raw, ".jpeg");
+    if (error)
+        *error = result;
+    return result == StorageError::None;
 }

@@ -12,6 +12,7 @@ CameraUtils cameraUtils;
 #include <cerrno>
 #include <cctype>
 #include <cstring>
+#include <mutex>
 #include <net/if.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -56,6 +57,10 @@ bool CameraUtils::setCameraIP()
 
 namespace
 {
+// The bundled cJSON parser writes a process-global error location even on
+// successful parses. Keep just the two local parse paths mutually exclusive.
+std::mutex jsonParsing;
+
 // cpp-httplib's normal read timeout starts over on each read. Use its HTTP
 // codec with a nonblocking IPv4 stream so a trickle of bytes cannot keep a
 // request alive indefinitely. Only the calling worker touches this socket.
@@ -259,7 +264,11 @@ TemperatureSample CameraUtils::getTemperature()
                         TemperatureFreshMs);
     if (!res)
         return {};
-    auto sample = parseTemperature(res->body);
+    TemperatureSample sample;
+    {
+        std::lock_guard<std::mutex> lock(jsonParsing);
+        sample = parseTemperature(res->body);
+    }
     sample.receivedMs = monotonicMs();
     if (sample.receivedMs - start >= TemperatureFreshMs)
         return {};
@@ -296,40 +305,33 @@ bool CameraUtils::setColorPalette(int palette)
     return cli->Put("/ISAPI/Image/channels/1/Palettes", data, "application/xml");
 }
 
-void CameraUtils::setDigitalNoiceReduce(int mode, int frameLevel, int interFrameLevel)
+bool CameraUtils::setDigitalNoiceReduce(int mode, int frameLevel, int interFrameLevel)
 {
-    if (!cli)
-        return;
+    if (!cli || mode < IR_DNR_MODE_CLOSE || mode > IR_DNR_MODE_ADVANCED ||
+        (mode != IR_DNR_MODE_CLOSE && (frameLevel < 0 || frameLevel > 100)) ||
+        (mode == IR_DNR_MODE_ADVANCED && (interFrameLevel < 0 || interFrameLevel > 100)))
+        return false;
     std::string data;
-    //= "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DigitalNoiseReduction><mode>";
-    if (mode < IR_DNR_MODE_CLOSE || mode > IR_DNR_MODE_ADVANCED)
-        mode = IR_DNR_MODE_CLOSE;
-    if (frameLevel < 0 || frameLevel > 100)
-        frameLevel = 50;
-    if (interFrameLevel < 0 || interFrameLevel > 100)
-        interFrameLevel = 50;
     if (mode == IR_DNR_MODE_CLOSE)
     {
         data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NoiseReduce><mode>close</mode></NoiseReduce>";
     }
     else if (mode == IR_DNR_MODE_GENERAL)
     {
-        data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NoiseReduce><mode>general</mode><GeneralMode><generalLevel>" + std::to_string(frameLevel) + "</frameLevel></GeneralMode></NoiseReduce>";
+        data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NoiseReduce><mode>general</mode><GeneralMode><generalLevel>" + std::to_string(frameLevel) + "</generalLevel></GeneralMode></NoiseReduce>";
     }
     else
     {
         data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NoiseReduce><mode>advanced</mode><AdvancedMode><FrameNoiseReduceLevel>" + std::to_string(frameLevel) + "</FrameNoiseReduceLevel><InterFrameNoiseReduceLevel>" + std::to_string(interFrameLevel) + "</InterFrameNoiseReduceLevel></AdvancedMode></NoiseReduce>";
     }
-    cli->Put("/ISAPI/Image/channels/1/noiseReduce", data, "application/xml");
+    return cli->Put("/ISAPI/Image/channels/1/noiseReduce", data, "application/xml");
 }
 
-void CameraUtils::setDigitalDetailEnhancement(bool en, int level)
+bool CameraUtils::setDigitalDetailEnhancement(bool en, int level)
 {
-    if (!cli)
-        return;
+    if (!cli || (en && (level < 0 || level > 100)))
+        return false;
     std::string data;
-    if (level < 0 || level > 100)
-        level = 50;
     if (en)
     {
         data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DDE><mode>on</mode><GeneralMode><enhanceLevel>" + std::to_string(level) + "</enhanceLevel></GeneralMode></DDE>";
@@ -338,7 +340,7 @@ void CameraUtils::setDigitalDetailEnhancement(bool en, int level)
     {
         data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DDE><mode>close</mode></DDE>";
     }
-    cli->Put("/ISAPI/Image/channels/1/DDE", data, "application/xml");
+    return cli->Put("/ISAPI/Image/channels/1/DDE", data, "application/xml");
 }
 
 // Require complete, length-delimited parts; JPEG/RAW bytes may contain arbitrary text.
@@ -407,8 +409,10 @@ static bool splitCapture(const std::string &type, const std::string &body, std::
     return body.compare(pos, 2, "\r\n") == 0 && pos + 2 < body.size();
 }
 
-bool CameraUtils::readJpegWithExtra(const std::string &base)
+bool CameraUtils::readJpegWithExtra(const CaptureTarget &base, StorageError *error)
 {
+    if (error)
+        *error = StorageError::IO;
     if (!cli || base.empty())
         return false;
     auto res = cli->Get("/ISAPI/Thermal/channels/1/thermometry/jpegPicWithAppendData?format=json",
@@ -417,9 +421,9 @@ bool CameraUtils::readJpegWithExtra(const std::string &base)
     if (!res ||
         !splitCapture(res->get_header_value("Content-Type"), res->body, parts) ||
         parts[1].size() < 4 || parts[1].compare(0, 2, "\xff\xd8") != 0 ||
-        parts[2].size() < thermal::RawBytes)
+        parts[2].size() < thermal::RawBytes || (active && !active->load()))
         return false;
-    return writeCapturePair(base, parts[2], parts[1]);
+    return writeCapturePair(base, parts[2], parts[1], error);
 }
 
 bool CameraUtils::setCenterMeasure(bool en)
@@ -430,7 +434,11 @@ bool CameraUtils::setCenterMeasure(bool en)
     auto res = cli->Get(path);
     if (!res)
         return false;
-    cJSON *root = cJSON_Parse(res->body.c_str());
+    cJSON *root;
+    {
+        std::lock_guard<std::mutex> lock(jsonParsing);
+        root = cJSON_Parse(res->body.c_str());
+    }
     auto *overlay = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "TemperatureCorrect"), "streamOverlay");
     if (!cJSON_IsBool(overlay))
     {

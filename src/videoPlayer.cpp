@@ -2,6 +2,10 @@
 #include "runtimeStats.h"
 #include <unistd.h>
 #include <algorithm>
+#include <cinttypes>
+extern "C" {
+#include <libavutil/time.h>
+}
 
 VideoPlayer videoPlayer;
 
@@ -9,6 +13,8 @@ void VideoPlayer::start(const std::string &url)
 {
     if (worker.joinable() || stopping)
         return;
+    if (statsEpoch == 0)
+        setStatsEnabled(runtimeStatsEnabled());
     avformat_network_init();
     recorder.start();
     worker = std::thread(&VideoPlayer::run, this, url);
@@ -22,6 +28,39 @@ bool VideoPlayer::stop()
     return recorder.shutdown();
 }
 
+void VideoPlayer::setPreviewVisible(bool visible)
+{
+    const unsigned hidden = !visible;
+    if ((previewEpoch.load() & 1u) == hidden)
+        return;
+    std::lock_guard<std::mutex> lock(mutex);
+    if ((previewEpoch.load() & 1u) != hidden)
+    {
+        ++previewEpoch;
+        pending = false;
+        frameMs = continuousSinceMs = pendingSinceUs = 0;
+    }
+}
+
+void VideoPlayer::setStatsEnabled(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    if (statsEpoch && counters.enabled == enabled)
+        return;
+    if (enabled)
+        counters = {};
+    counters.enabled = enabled;
+    pendingSinceUs = 0;
+    // A read already in progress belongs to the previous measurement window.
+    statsEpoch = (statsEpoch.load() & ~1u) + 2u + unsigned(enabled);
+}
+
+VideoStats VideoPlayer::stats()
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    return counters;
+}
+
 VideoStatus VideoPlayer::poll()
 {
     std::lock_guard<std::mutex> lock(mutex);
@@ -31,16 +70,25 @@ VideoStatus VideoPlayer::poll()
         std::swap(front, ready);
         pixels = buffers[front];
         pending = false;
+        if (pendingSinceUs)
+        {
+            const uint64_t age = av_gettime_relative() - pendingSinceUs;
+            ++counters.delivered;
+            counters.deliveryUs += age;
+            counters.maxDeliveryUs = std::max(counters.maxDeliveryUs, age);
+            pendingSinceUs = 0;
+        }
     }
     RecordState stoppingError;
-    const auto recording = recorder.poll(&stoppingError);
-    return {session, recording, pixels, frameMs, continuousSinceMs, stoppingError};
+    StorageInfo storage{};
+    const auto recording = recorder.poll(&stoppingError, &storage);
+    return {session, recording, pixels, frameMs, continuousSinceMs, stoppingError, storage};
 }
 
-bool VideoPlayer::startRecording(const char *base)
+bool VideoPlayer::startRecording(const CaptureTarget &base)
 {
     std::lock_guard<std::mutex> lock(mutex);
-    return !stopping && session && monotonicMs() - frameMs < PreviewTimeoutMs &&
+    return !stopping && session && monotonicMs() - lastDecodedMs < PreviewTimeoutMs &&
            recorder.requestStart(base);
 }
 
@@ -50,11 +98,16 @@ void VideoPlayer::stopRecording()
     recorder.requestStop();
 }
 
+static uint64_t average(uint64_t total, uint64_t count)
+{
+    return count ? total / count : 0;
+}
+
 void VideoPlayer::run(const std::string &url)
 {
     VideoCodec codec(stopping);
     const uint64_t start = monotonicMs();
-    const bool stats = runtimeStatsEnabled();
+    const bool logStats = runtimeStatsEnabled();
     bool linkReady = false;
     int retryMs = 500;
     unsigned attempts = 0;
@@ -69,34 +122,62 @@ void VideoPlayer::run(const std::string &url)
         {
             uint64_t lastLog = monotonicMs();
             bool first = true;
-            unsigned decoded = 0, replaced = 0;
+            unsigned previousEpoch = statsEpoch;
+            VideoStats previous = stats();
             while (!stopping)
             {
                 const uint64_t beforeRead = monotonicMs();
-                if (!codec.readFrame())
+                const unsigned window = statsEpoch;
+                const bool timed = window & 1u;
+                uint64_t decodeUs = 0;
+                if (!codec.readFrame(timed ? &decodeUs : nullptr))
                     break;
+                const unsigned view = previewEpoch;
+                const bool visible = !(view & 1u);
                 const uint64_t received = monotonicMs();
-                if (!codec.convert(buffers[writing], sizeof(buffers[writing])))
+                const uint64_t decodedAt = timed ? av_gettime_relative() : 0;
+                if (visible && !codec.convert(buffers[writing], sizeof(buffers[writing])))
                     break;
-                ++decoded;
+                const uint64_t convertUs = timed && visible ? av_gettime_relative() - decodedAt : 0;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+                    const bool measure = timed && window == statsEpoch;
                     if (!session)
                     {
+                        if (measure && generation)
+                            ++counters.reconnects;
                         if (++generation == 0)
                             ++generation;
                         session = generation;
-                        continuousSinceMs = received;
                     }
-                    else if (received - frameMs >= PreviewTimeoutMs)
-                        continuousSinceMs = received;
-                    frameMs = received;
-                    if (pending)
-                        ++replaced;
-                    std::swap(writing, ready);
-                    pending = true;
+                    lastDecodedMs = received;
+                    if (measure)
+                    {
+                        ++counters.decoded;
+                        counters.decodeUs += decodeUs;
+                        counters.maxDecodeUs = std::max(counters.maxDecodeUs, decodeUs);
+                        if (visible)
+                        {
+                            ++counters.converted;
+                            counters.convertUs += convertUs;
+                            counters.maxConvertUs = std::max(counters.maxConvertUs, convertUs);
+                        }
+                        else
+                            ++counters.skipped;
+                    }
+                    if (visible && view == previewEpoch)
+                    {
+                        if (!frameMs || received - frameMs >= PreviewTimeoutMs)
+                            continuousSinceMs = received;
+                        frameMs = received;
+                        if (pendingSinceUs)
+                            ++counters.replaced;
+                        pendingSinceUs = measure ? decodedAt : 0;
+                        std::swap(writing, ready);
+                        pending = true;
+                    }
                 }
-                recorder.submit(codec);
+                recorder.submit(codec, received);
                 retryMs = 500;
                 attempts = 0;
                 if (first)
@@ -106,11 +187,25 @@ void VideoPlayer::run(const std::string &url)
                             static_cast<unsigned long long>(received - attempt));
                     first = false;
                 }
-                if (stats && received - lastLog >= 5000)
+                if (logStats && timed && received - lastLog >= 5000)
                 {
-                    fprintf(stderr, "Video %u: %u decoded, %u unshown in %llu ms\n",
-                            generation, decoded, replaced, static_cast<unsigned long long>(received - lastLog));
-                    decoded = replaced = 0;
+                    const auto now = stats();
+                    if (now.enabled && window == previousEpoch && window == statsEpoch)
+                    {
+                        const auto decoded = now.decoded - previous.decoded;
+                        const auto converted = now.converted - previous.converted;
+                        const auto delivered = now.delivered - previous.delivered;
+                        fprintf(stderr, "Video %u: %" PRIu64 " decoded, %" PRIu64 " converted, "
+                                "%" PRIu64 " hidden, %" PRIu64 " delivered, %" PRIu64 " unshown "
+                                "in %" PRIu64 " ms, mean decode/convert/decode-to-UI %" PRIu64
+                                "/%" PRIu64 "/%" PRIu64 " us\n", generation, decoded, converted,
+                                now.skipped - previous.skipped, delivered, now.replaced - previous.replaced,
+                                received - lastLog, average(now.decodeUs - previous.decodeUs, decoded),
+                                average(now.convertUs - previous.convertUs, converted),
+                                average(now.deliveryUs - previous.deliveryUs, delivered));
+                    }
+                    previous = now;
+                    previousEpoch = window;
                     lastLog = received;
                 }
                 // RTSP normally paces itself. Yield only for a burst of already
@@ -123,7 +218,7 @@ void VideoPlayer::run(const std::string &url)
         {
             std::lock_guard<std::mutex> lock(mutex);
             session = 0;
-            frameMs = continuousSinceMs = 0;
+            lastDecodedMs = frameMs = continuousSinceMs = pendingSinceUs = 0;
             pending = false;
             if (!stopping)
                 recorder.requestStop(true);

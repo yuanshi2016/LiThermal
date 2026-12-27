@@ -63,8 +63,10 @@ void VideoCodec::closeInput()
     streamIndex = -1;
 }
 
-bool VideoCodec::readFrame()
+bool VideoCodec::readFrame(uint64_t *decodeUs)
 {
+    if (decodeUs)
+        *decodeUs = 0;
     if (!input)
         return false;
     deadline = av_gettime_relative() + 2000000;
@@ -76,9 +78,13 @@ bool VideoCodec::readFrame()
             return false;
         if (packet->stream_index != streamIndex || (packet->flags & AV_PKT_FLAG_CORRUPT))
             continue;
-        if (avcodec_send_packet(decoder, packet) < 0)
+        const int64_t started = decodeUs ? av_gettime_relative() : 0;
+        const int sent = avcodec_send_packet(decoder, packet);
+        const int ret = sent < 0 ? sent : avcodec_receive_frame(decoder, frame);
+        if (decodeUs)
+            *decodeUs += av_gettime_relative() - started;
+        if (sent < 0)
             continue;
-        int ret = avcodec_receive_frame(decoder, frame);
         if (ret == AVERROR(EAGAIN) || ret == AVERROR_INVALIDDATA)
             continue;
         if (ret < 0)

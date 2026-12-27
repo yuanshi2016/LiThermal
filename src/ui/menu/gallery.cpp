@@ -584,6 +584,13 @@ static void updateIndex(lv_timer_t *timer)
 }
 } // namespace
 
+bool galleryCoversPreview()
+{
+    // Leave live video on during the fade so the previous frame is not
+    // replaced by a black background halfway through the transition.
+    return fullscreen && (review.visible() || lv_obj_get_style_opa(fullscreen, 0) == LV_OPA_COVER);
+}
+
 void startGalleryIndex()
 {
     if (galleryIndexBusy())

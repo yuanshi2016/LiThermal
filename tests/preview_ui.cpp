@@ -16,9 +16,9 @@ bool CameraUtils::setCameraIP() { return true; }
 void CameraUtils::initHTTPClient() {}
 bool CameraUtils::setCenterMeasure(bool) { return true; }
 bool CameraUtils::set4117Cursor(bool, bool) { return true; }
-bool CameraUtils::setColorPalette(int) { return true; }
+bool CameraUtils::setColorPalette(int value) { return value != 5; }
 bool CameraUtils::calibrateManually() { return true; }
-bool CameraUtils::readJpegWithExtra(const std::string &) { return false; }
+bool CameraUtils::readJpegWithExtra(const CaptureTarget &, StorageError *) { return false; }
 bool settings_write(const settingsStorage_t &) { return true; }
 TemperatureSample CameraUtils::getTemperature()
 {
@@ -33,7 +33,9 @@ TemperatureSample CameraUtils::getTemperature()
 void waitboot_on_frame() {}
 bool galleryIndexBusy() { return false; }
 static int filenames;
-const char *allocateNewFilename() { return ++filenames == 1 ? "video" : "photo"; }
+static bool covered;
+bool galleryCoversPreview() { return covered; }
+CaptureTarget allocateCaptureTarget() { return ++filenames == 1 ? "video" : "photo"; }
 extern lv_obj_t *crosshairs_max_obj;
 
 template<class F>
@@ -138,11 +140,37 @@ int main()
     camera_ui_update();
     assert(labelIs("VIDEO OFFLINE") && hidden(preview));
 
+    videoPlayer.setStatsEnabled(true);
     const int peer = openPeer();
     sendFrames(peer, 1100 * 1024);
     until([] { return uiTemperature.state == TemperatureState::Valid; });
     assert(!hidden(preview) && hidden(status) && !hidden(crosshairs_max_obj));
     const auto session = uiTemperature.session;
+    auto *control = lv_obj_get_child(lv_layer_top(), 2);
+    globalSettings.colorPalette = 5;
+    until([&] { return !hidden(control) && !strcmp(lv_label_get_text(control), "CFG FAILED"); });
+    assert(uiTemperature.state == TemperatureState::Valid);
+    globalSettings.colorPalette = 3;
+    until([&] { return hidden(control); });
+    // Keep receiving MJPEG but stop converting frames behind a full photo.
+    current_mode = MODE_GALLERY;
+    covered = true;
+    until([&] { return videoPlayer.stats().skipped >= 3; });
+    assert(hidden(preview) && hidden(status) && !camera_media_busy());
+    const auto before = videoPlayer.stats();
+    for (int i = 0; i < 4; ++i)
+    {
+        camera_ui_update();
+        usleep(10000);
+    }
+    assert(videoPlayer.stats().converted == before.converted);
+    current_mode = MODE_MAINPAGE;
+    covered = false;
+    camera_ui_update();
+    assert(!labelIs("VIDEO HOLD"));
+    until([] { return uiTemperature.state == TemperatureState::Valid; });
+    assert(uiTemperature.session == session && !hidden(preview));
+    puts("PASS configuration failure feedback and invisible preview suppression");
     camera_record_toggle_dump_stream();
     until([&] { return !hidden(dot); });
 

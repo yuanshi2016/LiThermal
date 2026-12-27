@@ -1,4 +1,5 @@
 #pragma once
+#include "utils/mediaFile.h"
 #include <sys/stat.h>
 
 // The main thread owns both the directory scan and the published gallery index.
@@ -13,6 +14,8 @@ int getTotalImages();
 int getLastImageID(); // Next free ID, or 100000 if all IDs are occupied.
 int getNextImage(int current);
 int getPrevImage(int current);
+CaptureTarget allocateCaptureTarget();
+// Path-only helper for synchronous filename enumeration.
 const char *allocateNewFilename();
 
 // Only the handful of displayed cards keep file metadata. Never delete by ID alone.

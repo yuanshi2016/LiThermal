@@ -5,6 +5,7 @@
 #include "recordingFile.h"
 #include "utils/mediaFile.h"
 #include "utils/tiny_jpeg.h"
+#include <algorithm>
 #include <cassert>
 #include <csignal>
 #include <cstdio>
@@ -31,7 +32,7 @@ bool CameraUtils::setCenterMeasure(bool) { return true; }
 bool CameraUtils::set4117Cursor(bool, bool) { return true; }
 bool CameraUtils::setColorPalette(int) { ++paletteWrites; return true; }
 bool CameraUtils::calibrateManually() { return false; }
-bool CameraUtils::readJpegWithExtra(const std::string &) { return false; }
+bool CameraUtils::readJpegWithExtra(const CaptureTarget &, StorageError *) { return false; }
 bool settings_write(const settingsStorage_t &s) { return s.brightness != 42; }
 TemperatureSample CameraUtils::getTemperature()
 {
@@ -90,7 +91,7 @@ static void temperatureTests()
     assert(poll(2).state == TemperatureState::Stale);
     stalled = false;
     waitFor([&] { return poll(2).state == TemperatureState::Valid; });
-    assert(paletteWrites == 2);
+    waitFor([&] { return paletteWrites == 2; });
     worker.requestCalibration();
     waitFor([&] { poll(2); return events.calibrationFailed; });
     assert(worker.capture("snapshot", std::vector<uint8_t>(PreviewBytes, 80)));
@@ -134,6 +135,7 @@ static void codecTests()
     assert(!codec.open("missing.mjpeg"));
     assert(codec.open("input.mjpeg"));
     assert(codec.readFrame());
+    assert(codec.packetBytes() == jpeg.size());
     assert(!codec.convert(pixels.data(), PreviewBytes - 1));
     assert(codec.convert(pixels.data(), PreviewBytes));
     assert(pixels[PreviewBytes] == 17 && pixels[3] == 255);
@@ -148,6 +150,7 @@ static void codecTests()
     assert(contents("clip.jpeg") == jpeg && contents("clip.mjpeg") == jpeg + jpeg);
     codec.closeInput();
     codec.closeInput();
+    assert(codec.packetBytes() == 0);
     assert(codec.open("clip.mjpeg"));
     assert(codec.readFrame() && codec.readFrame() && !codec.readFrame());
     codec.closeInput();
@@ -265,6 +268,92 @@ static void blockedStreamTest(Stall at)
     close(listener);
 }
 
+static void hiddenPreviewTest()
+{
+    const auto jpeg = contents("snapshot.jpeg");
+    const auto stream = contents("input.mjpeg") + contents("input.mjpeg");
+    assert(writeNewFile("background.mjpeg", stream.data(), stream.size()));
+    VideoPlayer player;
+    player.setStatsEnabled(true);
+    player.setPreviewVisible(false);
+    player.start("background.mjpeg");
+    player.watchStorage(".");
+    VideoStatus status{};
+    waitFor([&] {
+        status = player.poll();
+        assert(!status.newFrame && !status.fresh(monotonicMs()));
+        return status.session && player.stats().skipped >= 3;
+    });
+    const uint32_t session = status.session;
+    auto counts = player.stats();
+    assert(counts.enabled && counts.decoded == counts.skipped && !counts.converted && !counts.delivered);
+    assert(player.startRecording("covered"));
+    waitFor([&] { return player.poll().recording == RecordState::Recording; });
+    const uint64_t resume = monotonicMs();
+    waitFor([&] {
+        player.setPreviewVisible(true); // Repeated UI updates cannot clear a pending frame.
+        status = player.poll();
+        return status.newFrame;
+    });
+    assert(status.session == session && status.continuousSinceMs >= resume);
+    assert(status.fresh(monotonicMs()));
+    const auto *displayed = status.newFrame;
+    const std::vector<uint8_t> snapshot(displayed, displayed + PreviewBytes);
+    waitFor([&] { return player.stats().replaced >= 2; }); // Leave a pending frame.
+    player.setPreviewVisible(false);
+    status = player.poll();
+    assert(!status.newFrame && !status.frameMs && !status.continuousSinceMs);
+    const auto before = player.stats();
+    waitFor([&] { return player.stats().skipped > before.skipped; });
+    counts = player.stats(); // Even a conversion already in flight is now finished.
+    waitFor([&] {
+        status = player.poll();
+        assert(!status.newFrame && !status.fresh(monotonicMs()));
+        return player.stats().skipped >= counts.skipped + 5;
+    });
+    assert(status.session == session && status.recording == RecordState::Recording);
+    assert(player.stats().converted == counts.converted);
+    assert(std::equal(snapshot.begin(), snapshot.end(), displayed));
+    player.stopRecording();
+    waitFor([&] { return player.poll().recording == RecordState::Saved; });
+    const auto recording = contents("covered.mjpeg");
+    assert(recording.size() >= 5 * jpeg.size() && recording.size() % jpeg.size() == 0);
+    assert(contents("covered.jpeg") == jpeg);
+
+    // Local EOF must tear down and reconnect even if no preview is requested.
+    waitFor([&] { return !player.poll().session; });
+    waitFor([&] {
+        status = player.poll();
+        return status.session > session && status.storage.checkedMs;
+    });
+    assert(!status.newFrame && !status.fresh(monotonicMs()));
+    counts = player.stats();
+    assert(counts.reconnects && counts.decoded == counts.skipped + counts.converted);
+    assert(counts.delivered && counts.maxDeliveryUs && counts.deliveryUs >= counts.maxDeliveryUs);
+    assert(counts.maxDecodeUs && counts.decodeUs >= counts.maxDecodeUs);
+    assert(counts.maxConvertUs && counts.convertUs >= counts.maxConvertUs);
+    player.setStatsEnabled(false);
+    const auto frozen = player.stats();
+    player.setPreviewVisible(true);
+    waitFor([&] { return player.poll().newFrame; });
+    assert(!player.stats().enabled && player.stats().decoded == frozen.decoded);
+    player.setStatsEnabled(true);
+    for (int i = 0; i < 50; ++i)
+    {
+        player.setPreviewVisible(false);
+        assert(!player.poll().newFrame);
+        player.setPreviewVisible(true);
+        usleep(300);
+    }
+    waitFor([&] { return player.poll().newFrame && player.stats().delivered; });
+    assert(player.stats().enabled && !player.stats().reconnects);
+    player.setPreviewVisible(false);
+    assert(player.stop() && !player.poll().session);
+    for (const char *path : {"background.mjpeg", "covered.jpeg", "covered.mjpeg"})
+        assert(unlink(path) == 0);
+    puts("PASS hidden preview, live recording, discarded pending frames, reconnect and timing windows");
+}
+
 static void playerTests()
 {
     VideoPlayer player;
@@ -310,6 +399,7 @@ int main()
     blockedStreamTest(Stall::Open);
     blockedStreamTest(Stall::Read);
     playerTests();
+    hiddenPreviewTest();
     for (auto file : {"snapshot.jpeg", "input.mjpeg", "clip.mjpeg", "clip.jpeg",
                       "limited.mjpeg", "limited.jpeg", "manual.jpeg", "manual.mjpeg",
                       "lost.jpeg", "lost.mjpeg", "shutdown.jpeg", "shutdown.mjpeg"})

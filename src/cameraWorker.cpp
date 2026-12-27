@@ -8,7 +8,7 @@
 
 CameraWorker cameraWorker;
 
-static bool encodePhoto(const std::string &base, const std::vector<uint8_t> &pixels)
+static bool encodePhoto(const CaptureTarget &base, const std::vector<uint8_t> &pixels, StorageError *error)
 {
     if (pixels.size() != PreviewBytes)
         return false;
@@ -19,7 +19,7 @@ static bool encodePhoto(const std::string &base, const std::vector<uint8_t> &pix
         out.insert(out.end(), bytes, bytes + size);
     };
     return tje_encode_with_func(append, &jpeg, 3, PreviewWidth, PreviewHeight, 4, pixels.data()) &&
-           writeNewFile(base + ".jpeg", jpeg.data(), jpeg.size());
+           writePhoto(base, jpeg.data(), jpeg.size(), error);
 }
 
 void CameraWorker::start()
@@ -29,10 +29,13 @@ void CameraWorker::start()
         return;
     running = true;
     session = intervalMs = 0;
-    latest = {};
+    display = recording = {};
+    sampling = {};
+    palette = center = cursors = {};
     pending = {};
     calibrate = false;
-    worker = std::thread(&CameraWorker::run, this);
+    sampler = std::thread(&CameraWorker::sample, this);
+    controller = std::thread(&CameraWorker::control, this);
     saver = std::thread(&CameraWorker::save, this);
 }
 
@@ -41,11 +44,17 @@ bool CameraWorker::stop()
     {
         std::lock_guard<std::mutex> lock(mutex);
         running = false;
+        sampleActive = false;
+        controlActive = false;
+        // The saver still owns its accepted photo, including its RAW deadline.
     }
-    cameraWake.notify_one();
+    sampleWake.notify_one();
+    controlWake.notify_one();
     saveWake.notify_one();
-    if (worker.joinable())
-        worker.join();
+    if (sampler.joinable())
+        sampler.join();
+    if (controller.joinable())
+        controller.join();
     if (saver.joinable())
         saver.join();
     return !pending.photoFailed && !pending.settingsFailed;
@@ -62,7 +71,7 @@ void CameraWorker::requestCalibration()
         return;
     }
     calibrate = true;
-    cameraWake.notify_one();
+    controlWake.notify_one();
 }
 
 void CameraWorker::requestSettingsSave(const settingsStorage_t &settings)
@@ -81,12 +90,13 @@ bool CameraWorker::capturePending()
     return captureSession != 0;
 }
 
-bool CameraWorker::capture(const std::string &base, std::vector<uint8_t> pixels)
+bool CameraWorker::capture(const CaptureTarget &base, std::vector<uint8_t> pixels)
 {
     std::lock_guard<std::mutex> lock(mutex);
     if (!running || !session || captureSession || base.empty())
         return false;
     basename = base;
+    rawActive = pixels.empty();
     snapshot = std::move(pixels);
     captureSession = session;
     saveWake.notify_one();
@@ -106,8 +116,25 @@ static uint32_t pollInterval(const settingsStorage_t &settings)
     return settings.graphRefreshInterval == 1 ? 100 : TemperatureFreshMs / 2;
 }
 
+CameraControlState CameraWorker::controlState() const
+{
+    if (!session)
+        return CameraControlState::Idle;
+    auto state = CameraControlState::Submitted;
+    for (auto option : {&palette, &center, &cursors})
+    {
+        if (option->state == CameraControlState::Retrying)
+            return CameraControlState::Retrying;
+        if (option->state == CameraControlState::Failed)
+            state = CameraControlState::Failed;
+        else if (option->state == CameraControlState::Pending && state == CameraControlState::Submitted)
+            state = CameraControlState::Pending;
+    }
+    return state;
+}
+
 TemperatureSample CameraWorker::update(uint32_t id, bool live, const settingsStorage_t &settings,
-                                       CameraEvents &events)
+                                       CameraEvents &events, bool recordTemperature)
 {
     std::lock_guard<std::mutex> lock(mutex);
     if (!running)
@@ -117,46 +144,131 @@ TemperatureSample CameraWorker::update(uint32_t id, bool live, const settingsSto
     }
     events = pending;
     pending = {};
-    const uint32_t interval = id && live ? pollInterval(settings) : 0;
-    const int newPalette = settings.colorPalette;
-    const int newCenter = settings.enableCenterValueDisplay != 0;
-    const int newCursors = settings.use4117Cursors ?
-        (settings.enableMinValueDisplay ? 1 : 0) | (settings.enableMaxValueDisplay ? 2 : 0) : 0;
-    if (session != id && calibrate)
-    {
-        calibrate = false;
-        events.calibrationFailed = true;
-    }
-    if (session != id || (intervalMs == 0) != (interval == 0))
-    {
-        // A short pause can begin and end during one GET, without changing id.
-        ++measurementEpoch;
-        latest = {};
-    }
-    if (session != id || intervalMs != interval || palette != newPalette ||
-        center != newCenter || cursors != newCursors)
+    events.sampling = sampling;
+    const bool changed = session != id;
+    if (changed)
     {
         session = id;
-        intervalMs = interval;
-        palette = newPalette;
-        center = newCenter;
-        cursors = newCursors;
-        cameraWake.notify_one();
+        controlActive = false;
+        rawActive = false;
+        palette = center = cursors = {};
+        events.calibrationFailed |= calibrate;
+        calibrate = false;
     }
-    auto sample = latest;
-    if (id && !interval)
+
+    bool configure = changed;
+    auto request = [&](Option &option, int value) {
+        if (option.value == value)
+            return;
+        option.value = value;
+        option.state = CameraControlState::Pending;
+        configure = true;
+    };
+    request(palette, settings.colorPalette);
+    request(center, settings.enableCenterValueDisplay != 0);
+    request(cursors, settings.use4117Cursors ?
+        (settings.enableMinValueDisplay ? 1 : 0) | (settings.enableMaxValueDisplay ? 2 : 0) : 0);
+    if (configure)
+        controlWake.notify_one();
+    events.control = controlState();
+
+    // A consumer can stop and resume within one GET. Even then it must not
+    // inherit that response, while the other consumer may still need it.
+    const auto demand = [changed](Consumer &consumer, bool enable) {
+        if (changed || !enable)
+            consumer = {};
+        consumer.enabled = enable;
+    };
+    uint32_t interval = id && live ? pollInterval(settings) : 0;
+    demand(display, interval != 0);
+    demand(recording, id && recordTemperature);
+    if (recording.enabled && (!interval || interval > 100))
+        interval = 100;
+    const bool restart = sampleActive && !display.accept && !recording.accept;
+    if (restart)
+        sampleActive = false;
+    if (changed || restart || intervalMs != interval)
     {
-        sample.session = id;
-        sample.state = TemperatureState::Idle;
+        intervalMs = interval;
+        sampleWake.notify_one();
+    }
+
+    const auto now = monotonicMs();
+    events.recordingSample = recording.latest;
+    events.recordingSample.state = recording.latest.status(now, id);
+    auto result = display.latest;
+    if (id && !display.enabled)
+    {
+        result.session = id;
+        result.state = TemperatureState::Idle;
     }
     else
-        sample.state = sample.status(monotonicMs(), id);
-    return sample;
+        result.state = result.status(now, id);
+    return result;
+}
+
+void CameraWorker::sample()
+{
+    CameraUtils camera(sampleActive);
+    camera.initHTTPClient();
+    uint32_t sequence = 0;
+    uint64_t lastRead = 0;
+    std::unique_lock<std::mutex> lock(mutex);
+    while (running)
+    {
+        if (!intervalMs)
+        {
+            sampleWake.wait(lock);
+            continue;
+        }
+        const auto now = monotonicMs();
+        const auto due = lastRead + intervalMs;
+        if (sampleActive && due > now)
+        {
+            sampleWake.wait_for(lock, std::chrono::milliseconds(due - now));
+            continue;
+        }
+        display.accept = display.enabled;
+        recording.accept = recording.enabled;
+        sampleActive = true;
+        lock.unlock();
+        const auto started = monotonicMs();
+        auto result = camera.getTemperature();
+        lastRead = monotonicMs();
+        lock.lock();
+        if (!sampleActive)
+            continue;
+        const auto elapsed = lastRead - started;
+        ++sampling.requests;
+        sampling.elapsedMs += elapsed;
+        sampling.maxMs = std::max(sampling.maxMs, elapsed);
+        if (elapsed >= TemperatureFreshMs)
+        {
+            ++sampling.timeouts;
+            result = {};
+        }
+        if (result.state == TemperatureState::Frozen)
+            ++sampling.frozen;
+        else if (result.state != TemperatureState::Valid)
+            ++sampling.failures;
+        // Keep failed attempts identifiable in a recording too. They carry
+        // no temperature, only the time at which the failure became known.
+        if (!result.receivedMs && result.state == TemperatureState::Stale)
+            result.receivedMs = lastRead;
+        result.session = session;
+        if (!++sequence)
+            ++sequence;
+        result.sequence = sequence;
+        if (display.accept)
+            display.latest = result;
+        if (recording.accept)
+            recording.latest = result;
+    }
 }
 
 void CameraWorker::save()
 {
-    CameraUtils camera;
+    CameraUtils camera(rawActive);
     camera.initHTTPClient();
     for (;;)
     {
@@ -166,17 +278,22 @@ void CameraWorker::save()
         {
             auto base = std::move(basename);
             auto pixels = std::move(snapshot);
-            const bool sameSession = session == captureSession;
+            const bool sameSession = rawActive && session == captureSession;
             lock.unlock();
             // A copied screen is self-contained. A queued RAW request must
             // never be sent to a replacement camera connection.
-            const bool ok = pixels.empty() ? sameSession && camera.readJpegWithExtra(base) :
-                                             encodePhoto(base, pixels);
+            StorageError error = StorageError::None;
+            const bool ok = pixels.empty() ? sameSession && camera.readJpegWithExtra(base, &error) :
+                                             encodePhoto(base, pixels, &error);
             lock.lock();
             if (ok)
                 pending.photoSaved = true;
             else
+            {
                 pending.photoFailed = true;
+                pending.photoError = error == StorageError::None ? StorageError::IO : error;
+            }
+            rawActive = false;
             captureSession = 0;
             lock.unlock();
         }
@@ -195,86 +312,59 @@ void CameraWorker::save()
     }
 }
 
-void CameraWorker::run()
+void CameraWorker::control()
 {
-    CameraUtils camera(running);
+    CameraUtils camera(controlActive);
     camera.initHTTPClient();
-    struct Option
-    {
-        int applied = -1;
-        uint64_t nextAttempt = 0;
-    };
-    Option paletteState, centerState, cursorState;
-    uint32_t previousSession = 0, lastEpoch = 0, sequence = 0;
-    uint64_t lastRead = 0;
     std::unique_lock<std::mutex> lock(mutex);
     while (running)
     {
-        const bool connected = session != previousSession;
-        if (connected)
-        {
-            previousSession = session;
-            paletteState = centerState = cursorState = {};
-        }
         if (calibrate)
         {
             calibrate = false;
+            controlActive = true;
             lock.unlock();
             const bool ok = camera.calibrateManually();
             lock.lock();
-            if (!ok)
+            if (controlActive && !ok)
                 pending.calibrationFailed = true;
             continue;
         }
 
         const uint64_t now = monotonicMs();
         uint64_t due = UINT64_MAX;
-        if (intervalMs)
-            due = lastEpoch == measurementEpoch ? lastRead + intervalMs : 0;
-        // Start a new connection with its palette. Between subsequent
-        // configuration requests give any due temperature read priority.
-        if (!connected && now >= due)
-        {
-            lastEpoch = measurementEpoch;
-            lock.unlock();
-            auto sample = camera.getTemperature();
-            lastRead = monotonicMs();
-            lock.lock();
-            if (running && lastEpoch == measurementEpoch)
-            {
-                sample.session = session;
-                sample.sequence = ++sequence;
-                latest = sample;
-            }
-            continue;
-        }
-
-        // Each field backs off independently. An unchanged UI tick cannot
-        // resubmit a failed request or postpone the next measurement.
-        auto configure = [&](Option &option, int wanted, auto write) {
-            if (!session || option.applied == wanted)
+        // Each field backs off independently even with no local sampling.
+        auto configure = [&](Option &option, auto write) {
+            if (!session || option.state == CameraControlState::Submitted)
                 return false;
             if (now < option.nextAttempt)
             {
                 due = std::min(due, option.nextAttempt);
                 return false;
             }
+            const int wanted = option.value;
+            if (option.state == CameraControlState::Failed)
+                option.state = CameraControlState::Retrying;
+            controlActive = true;
             lock.unlock();
             const bool ok = write(wanted);
-            if (ok)
-                option.applied = wanted;
-            option.nextAttempt = monotonicMs() + (ok ? 100 : 2000);
             lock.lock();
+            if (controlActive)
+            {
+                if (option.value == wanted)
+                    option.state = ok ? CameraControlState::Submitted : CameraControlState::Failed;
+                option.nextAttempt = monotonicMs() + (ok ? 100 : 2000);
+            }
             return true;
         };
-        if (configure(paletteState, palette, [&](int v) { return camera.setColorPalette(v); }) ||
-            configure(centerState, center, [&](int v) { return camera.setCenterMeasure(v); }) ||
-            configure(cursorState, cursors, [&](int v) { return camera.set4117Cursor(v & 1, v & 2); }))
+        if (configure(palette, [&](int v) { return camera.setColorPalette(v); }) ||
+            configure(center, [&](int v) { return camera.setCenterMeasure(v); }) ||
+            configure(cursors, [&](int v) { return camera.set4117Cursor(v & 1, v & 2); }))
             continue;
 
         if (due == UINT64_MAX)
-            cameraWake.wait(lock);
+            controlWake.wait(lock);
         else if (due > now)
-            cameraWake.wait_for(lock, std::chrono::milliseconds(due - now));
+            controlWake.wait_for(lock, std::chrono::milliseconds(due - now));
     }
 }

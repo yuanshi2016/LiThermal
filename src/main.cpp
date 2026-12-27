@@ -28,7 +28,16 @@ int main()
     lv_obj_clear_flag(lv_layer_top(), LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(lv_layer_sys(), LV_OBJ_FLAG_SCROLLABLE);
     waitboot_scr_load(lv_scr_act());
+    videoPlayer.watchStorage(GALLERY_PATH);
     camera_ui_init();
+    switch (settings_source())
+    {
+    case SettingsSource::Recovered: camera_notice("SETTINGS RECOVERED"); break;
+    case SettingsSource::Damaged: camera_notice("SETTINGS RESET"); break;
+    case SettingsSource::Unsupported: camera_notice("NEWER SETTINGS FILE"); break;
+    case SettingsSource::Unavailable: camera_notice("SETTINGS UNAVAILABLE"); break;
+    default: break;
+    }
     widget_graph_create();
     widget_graph_updateSettings();
     ui_crosshairs_create();
