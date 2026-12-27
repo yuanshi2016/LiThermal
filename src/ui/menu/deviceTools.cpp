@@ -289,9 +289,13 @@ void render()
         lv_obj_set_style_text_color(row.name, lv_color_hex(active ? Text : Muted), 0);
         lv_obj_set_style_text_color(row.value, lv_color_hex(editing ? Amber : active ? Mint : Text), 0);
         lv_label_set_text(row.name, item.title);
+        if (stats)
+        {
+            lv_label_set_text(row.value, counters[i][0] ? counters[i] : "--");
+            continue;
+        }
         char value[32];
-        const char *description = stats ? (counters[i][0] ? counters[i] : "--") :
-                                  describe(item.field, panel.editing && active, value);
+        const char *description = describe(item.field, panel.editing && active, value);
         if (editing)
         {
             snprintf(text, sizeof(text), "<  %s  >", description);
