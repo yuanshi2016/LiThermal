@@ -372,7 +372,13 @@ int main()
     fieldsAndCollisions();
     changedDuringWrite();
     interrupted();
+    // First use creates ThermalCSV and changes DCIM itself. The scanner
+    // must reject that snapshot. Later exports change only the subdirectory.
     assert(rmdir(folder) == 0 && beginGalleryScan(directory));
+    std::string firstExport;
+    assert(Photos().compare(firstExport) && unlink(first) == 0);
+    assert(scanGalleryBatch(32) == GalleryScan::Failed);
+    assert(beginGalleryScan(directory));
     pthread_attr_t attr;
     assert(pthread_attr_init(&attr) == 0 && pthread_attr_setstacksize(&attr, 64 * 1024) == 0);
     constexpr int workers = 3;

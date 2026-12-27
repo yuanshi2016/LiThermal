@@ -13,6 +13,51 @@
 #include <dirent.h>
 #include <fstream>
 #include <vector>
+#include <atomic>
+#include <cstdarg>
+#include <fcntl.h>
+#include <sys/syscall.h>
+
+// Arm a single storage operation from the UI thread. Keep the worker inside the
+// call while real LVGL timers, rotations, Back and another album visit run.
+static std::atomic<bool> pauseOpen{false}, pauseDelete{false}, blocked{false}, failDelete{false};
+static const auto uiThread = std::this_thread::get_id();
+
+static void blockWorker()
+{
+    assert(std::this_thread::get_id() != uiThread);
+    blocked = true;
+    while (blocked)
+        usleep(500);
+}
+
+extern "C" int openat(int dir, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE)
+    {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    if ((flags & O_DIRECTORY) && !strcmp(path, ".") && pauseOpen.exchange(false))
+        blockWorker();
+    return static_cast<int>(syscall(SYS_openat, dir, path, flags, mode));
+}
+
+extern "C" int unlinkat(int dir, const char *name, int flags) noexcept(noexcept(::unlinkat(dir, name, flags)))
+{
+    if (pauseDelete.exchange(false))
+        blockWorker();
+    if (failDelete.exchange(false))
+    {
+        errno = EROFS;
+        return -1;
+    }
+    return static_cast<int>(syscall(SYS_unlinkat, dir, name, flags));
+}
+
 
 bool global_poweroff_request = false;
 bool HAL::key_press_event[4]{};
@@ -90,13 +135,13 @@ static void show()
 {
     current_mode = MODE_GALLERY;
     menu_gallery_show();
-    assert(current_state == GALLERY_STATE_SCANNING);
+    assert(current_state == GALLERY_STATE_SCANNING || current_state == GALLERY_STATE_LIST);
 }
 
 static void openGallery()
 {
     show();
-    waitFor([] { return current_state == GALLERY_STATE_LIST; });
+    waitFor([] { return current_state == GALLERY_STATE_LIST && !galleryIndexBusy(); });
 }
 
 static void back() { menu_gallery_loop(true); }
@@ -130,6 +175,7 @@ static void finishDelete()
 {
     lv_event_send(deleteButton, LV_EVENT_CLICKED, nullptr);
     assert(!deleteButton);
+    waitFor([] { return current_state != GALLERY_STATE_DELETING; });
 }
 
 static void confirmDelete()
@@ -254,6 +300,76 @@ static void navigationAndDeletion()
     assert(current_mode == MODE_MAINPAGE);
     assert(unlink("CAP00001.jpeg.bak") == 0 && unlink("CAP00006.mjpeg") == 0 && unlink("CAP00007.raw") == 0);
     puts("PASS gallery deletion errors, exact groups and removing the last photo");
+}
+
+static void slowStorage()
+{
+    save("CAP00008.jpeg", jpeg(32));
+    save("CAP00016.jpeg", jpeg(64));
+    save("CAP00032.jpeg", jpeg(96));
+    openGallery();
+    ready();
+    back();
+
+    // Change the visible set without changing its size. Do not run the frame
+    // timer until the scan thread is inside openat so it cannot hit the gate.
+    assert(unlink("CAP00008.jpeg") == 0);
+    save("CAP00048.jpeg", jpeg(128));
+    pauseOpen = true;
+    show();
+    assert(galleryIndexBusy() && current_state == GALLERY_STATE_LIST && selected() == 32);
+    updateIndex(indexTimer);
+    for (int i = 0; i < 5000 && !blocked; ++i)
+        usleep(1000);
+    assert(blocked);
+    ready();
+    assert(std::abs(thumbColor() - 96) < 5);
+    press(2);
+    assert(!deleteButton && notice == "GALLERY SCANNING");
+    back();
+    assert(current_mode == MODE_MAINPAGE && !galleryIndexBusy() && getLastImageID() == 33);
+    const auto reserved = allocateCaptureTarget();
+    assert(reserved && reserved.base == "./CAP00033");
+    show();
+    updateIndex(indexTimer);
+    rotate(1);
+    ready();
+    assert(selected() == 16 && std::abs(thumbColor() - 64) < 5);
+    blocked = false;
+    waitFor([] { return !galleryIndexBusy(); });
+    ready();
+    assert(selected() == 16 && totalImages == 3 && centerImageID == 1);
+    assert(getLastImageID() == 49 && getImagePosition(8) == 0 && getImagePosition(48) == 3);
+    back();
+    openGallery();
+    ready();
+    assert(selected() == 48 && std::abs(thumbColor() - 128) < 5);
+    puts("PASS cached covers, responsive Back, cancelled scan and changed external set with preserved selection");
+
+    startDelete();
+    pauseDelete = true;
+    lv_event_send(deleteButton, LV_EVENT_CLICKED, nullptr);
+    waitFor([] { return blocked.load(); });
+    assert(current_state == GALLERY_STATE_DELETING && galleryIndexBusy());
+    rotate(1);
+    press(3);
+    assert(selected() == 48 && !fullscreen && !deleteButton);
+    back();
+    assert(current_mode == MODE_MAINPAGE && !allocateCaptureTarget());
+    show();
+    assert(current_state == GALLERY_STATE_SCANNING);
+    blocked = false;
+    waitFor([] { return current_state == GALLERY_STATE_LIST && !galleryIndexBusy(); });
+    assert(totalImages == 2 && selected() == 32 && access("CAP00048.jpeg", F_OK));
+    failDelete = true;
+    confirmDelete();
+    assert(notice == "DELETE ERROR" && access("CAP00032.jpeg", F_OK) == 0);
+    waitFor([] { return current_state == GALLERY_STATE_LIST && !galleryIndexBusy(); });
+    assert(totalImages == 2 && selected() == 32);
+    confirmDelete();
+    confirmDelete();
+    assert(current_mode == MODE_MAINPAGE);
+    puts("PASS pending delete blocks duplicate input, survives Back and reentry, read-only failure rescans");
 }
 
 static void waitMs(uint32_t delay)
@@ -558,6 +674,7 @@ int main()
     const int initialDescriptors = descriptorCount();
     bootAndPlayback();
     navigationAndDeletion();
+    slowStorage();
     reversalAndReplacement();
     videoReplacement();
     comparePhotos();

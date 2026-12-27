@@ -2,7 +2,7 @@
 #include "utils/mediaFile.h"
 #include <sys/stat.h>
 
-// The main thread owns both the directory scan and the published gallery index.
+// Synchronous helpers for standalone scans. Only the owner publishes the index.
 enum class GalleryScan { Reading, Complete, Failed };
 bool beginGalleryScan(const char *directory, void (*requestRescan)() = nullptr);
 GalleryScan scanGalleryBatch(unsigned maxEntries);
@@ -14,6 +14,7 @@ int getTotalImages();
 int getLastImageID(); // Next free ID, or 100000 if all IDs are occupied.
 int getNextImage(int current);
 int getPrevImage(int current);
+int getImagePosition(int id); // One-based, or zero if no longer in this index.
 CaptureTarget allocateCaptureTarget();
 // Path-only helper for synchronous filename enumeration.
 const char *allocateNewFilename();
@@ -44,7 +45,15 @@ int openGalleryRaw(const char *directory, const GalleryCapture &shown);
 bool galleryCaptureMatches(const char *directory, const GalleryCapture &shown);
 bool deleteGalleryCapture(const GalleryCapture &shown);
 
+// UI requests and polls on the same thread. Only a complete scan or a verified
+// deletion can update the published index. Cancellation never waits for disk I/O.
+enum class GalleryWork { Pending, Unchanged, Updated, ScanFailed, Deleted, DeleteFailed };
+bool queueGalleryScan(const char *directory, void (*requestRescan)());
+bool queueGalleryDelete(const GalleryCapture &shown);
+GalleryWork pollGalleryWork();
+bool stopGalleryWork();
+
 // LVGL integration in gallery.cpp.
 void startGalleryIndex();
-// Joins any CSV export. False means an unreported write failure.
+// Joins any CSV export and confirmed deletion. False means an unreported failure.
 bool stopGallery();

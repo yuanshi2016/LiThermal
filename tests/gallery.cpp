@@ -195,10 +195,51 @@ static void changedFileTests(const std::string &dir)
     shown = snapshot(12);
     createFile(files[1]);
     assert(!deleteGalleryCapture(shown)); // Companion added.
+    assert(link(files[1], "alias") == 0 && !removeCapture(12));
+    removeFile("alias"); // Never delete a group with an aliased companion.
     for (const auto *file : files)
         checkOldFile(file);
     assert(removeCapture(12) && getTotalImages() == 0);
     puts("PASS gallery rejects changed covers and companions and rescans a replacement directory");
+}
+
+static GalleryWork completed()
+{
+    for (int i = 0; i < 10000; ++i)
+    {
+        const auto result = pollGalleryWork();
+        if (result != GalleryWork::Pending)
+            return result;
+        usleep(1000);
+    }
+    assert(false);
+    return GalleryWork::Pending;
+}
+
+static void workerTests(const std::string &dir)
+{
+    assert(!galleryIndexBusy() && getTotalImages() == 0);
+    assert(symlink(".", "redirect") == 0);
+    assert(queueGalleryScan("redirect/album", nullptr));
+    assert(completed() == GalleryWork::ScanFailed && access("album", F_OK) != 0);
+    removeFile("redirect");
+    assert(queueGalleryScan("album", nullptr) && completed() == GalleryWork::Updated);
+    createFile("album/CAP00009.jpeg");
+    assert(queueGalleryScan("album", nullptr) && completed() == GalleryWork::Updated);
+    assert(queueGalleryScan("album", nullptr) && completed() == GalleryWork::Unchanged);
+    assert(getImagePosition(9) == 1 && !getImagePosition(-1) && !getImagePosition(100000));
+    const auto old = snapshot(9, "album");
+    createFile("new");
+    assert(rename("new", "album/CAP00009.jpeg") == 0);
+    assert(queueGalleryDelete(old) && galleryIndexBusy());
+    assert(!queueGalleryScan(dir.c_str(), nullptr) && !queueGalleryDelete(old));
+    assert(!stopGalleryWork() && stopGalleryWork() && !galleryIndexBusy());
+    checkOldFile("album/CAP00009.jpeg");
+    assert(getTotalImages() == 1 && queueGalleryDelete(snapshot(9, "album")));
+    cancelGalleryScan(); // A confirmed delete must finish even during exit.
+    assert(galleryIndexBusy() && stopGalleryWork() && !getTotalImages());
+    assert(rmdir("album") == 0 && readFiles(dir.c_str()));
+    puts("PASS worker shutdown preserves confirmed deletes and reports stale confirmations once");
 }
 
 static void largeDirectoryTests(const std::string &dir)
@@ -227,6 +268,23 @@ static void largeDirectoryTests(const std::string &dir)
         ++batches;
     } while (result == GalleryScan::Reading);
     assert(result == GalleryScan::Complete && batches >= 64 && getTotalImages() == count);
+    assert(beginGalleryScan(dir.c_str()) && scanGalleryBatch(1) == GalleryScan::Reading);
+    createFile("CAP09000.jpeg");
+    assert(scanGalleryBatch(8192) == GalleryScan::Failed && getTotalImages() == count);
+    for (int i = 0; i < 100; ++i)
+    {
+        assert(queueGalleryScan(dir.c_str(), nullptr));
+        assert(pollGalleryWork() == GalleryWork::Pending);
+        assert(!allocateCaptureTarget() && getTotalImages() == count);
+        cancelGalleryScan();
+        assert(!galleryIndexBusy());
+    }
+    assert(queueGalleryScan(dir.c_str(), nullptr) && completed() == GalleryWork::Updated);
+    assert(getTotalImages() == count + 1 && getImagePosition(9000) == count + 1);
+    assert(queueGalleryDelete(snapshot(9000)) && completed() == GalleryWork::Deleted);
+    assert(getTotalImages() == count && stopGalleryWork());
+    // Rebuild after deleting a noncontiguous highest entry.
+    assert(readFiles(dir.c_str()));
     checkAllocation(dir, count);
     for (int i = 0; i < count; ++i)
         removeFile(name(i) + ".jpeg");
@@ -252,6 +310,7 @@ int main()
     assert(mkdtemp(dir) && chdir(dir) == 0);
     fileTests(dir);
     changedFileTests(dir);
+    workerTests(dir);
     largeDirectoryTests(dir);
     assert(chdir("/") == 0 && rmdir(dir) == 0);
     assert(!allocateNewFilename());

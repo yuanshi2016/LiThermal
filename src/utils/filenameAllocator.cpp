@@ -1,12 +1,16 @@
 #include "utils/filenameAllocator.h"
+#include <atomic>
 #include <bitset>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -29,11 +33,9 @@ struct GalleryIndex
     int next = 0;
 };
 
-// A partial or cancelled scan must never discard reservations from the last complete one.
-GalleryIndex indexes[2];
-GalleryIndex *active = &indexes[0];
-GalleryIndex *pending = &indexes[1];
-DIR *reader = nullptr;
+// Readers on the UI thread always see the last complete index. A worker builds
+// the next pair of bitmaps separately, including when a scan is cancelled.
+GalleryIndex active;
 
 int parseId(const char *name, bool &cover)
 {
@@ -51,17 +53,17 @@ int parseId(const char *name, bool &cover)
     return known ? id : -1;
 }
 
-void indexEntry(const dirent &entry)
+void indexEntry(GalleryIndex &index, DIR *reader, const dirent &entry)
 {
     bool cover;
     const int id = parseId(entry.d_name, cover);
     if (id < 0)
         return;
     // Even orphan companions, directories and links block creation of a matching filename.
-    pending->occupied.set(id);
-    if (id >= pending->next)
-        pending->next = id + 1;
-    if (!cover || pending->visible[id])
+    index.occupied.set(id);
+    if (id >= index.next)
+        index.next = id + 1;
+    if (!cover || index.visible[id])
         return;
 
     // Avoid a lookup for every ordinary directory entry on large cards.
@@ -73,17 +75,17 @@ void indexEntry(const dirent &entry)
     }
     else if (entry.d_type != DT_REG)
         return;
-    pending->visible.set(id);
-    ++pending->total;
+    index.visible.set(id);
+    ++index.total;
 }
 
-int openIndexedDirectory()
+int openVerifiedDirectory(const char *path, dev_t device, ino_t inode)
 {
-    const int fd = openStorageDirectory(active->directory.c_str());
+    const int fd = openStorageDirectory(path);
     if (fd < 0)
         return -1;
     struct stat info;
-    if (fstat(fd, &info) == 0 && info.st_dev == active->device && info.st_ino == active->inode)
+    if (fstat(fd, &info) == 0 && info.st_dev == device && info.st_ino == inode)
         return fd;
     close(fd);
     return -1;
@@ -91,10 +93,10 @@ int openIndexedDirectory()
 
 void rescanDirectory()
 {
-    if (active->requestRescan)
-        active->requestRescan();
-    else if (!active->directory.empty())
-        beginGalleryScan(active->directory.c_str());
+    if (active.requestRescan)
+        active.requestRescan();
+    else if (!active.directory.empty())
+        beginGalleryScan(active.directory.c_str());
 }
 
 std::string captureName(int id)
@@ -175,7 +177,7 @@ bool matchesPhoto(int dir, const GalleryCapture &shown)
 
 int navigate(int current, int step)
 {
-    if (!active->total)
+    if (!active.total)
         return -1;
     if (current < 0 || current >= capacity)
         current = step > 0 ? capacity - 1 : 0;
@@ -186,68 +188,362 @@ int navigate(int current, int step)
             current = 0;
         else if (current < 0)
             current = capacity - 1;
-    } while (!active->visible[current]);
+    } while (!active.visible[current]);
     return current;
 }
+
+struct DirectoryScan
+{
+    std::unique_ptr<GalleryIndex> index;
+    DIR *reader = nullptr;
+    struct stat original{};
+
+    ~DirectoryScan() { cancel(); }
+
+    void cancel()
+    {
+        if (reader)
+            closedir(reader);
+        reader = nullptr;
+        index.reset();
+    }
+
+    bool begin(const char *directory, void (*requestRescan)())
+    {
+        if (!directory || !*directory)
+            return false;
+        index.reset(new GalleryIndex);
+        index->directory = directory;
+        index->requestRescan = requestRescan;
+        const int fd = openStorageDirectory(directory);
+        if (fd < 0)
+            return false;
+        if (fstat(fd, &original) != 0 || !(reader = fdopendir(fd)))
+        {
+            close(fd);
+            return false;
+        }
+        index->device = original.st_dev;
+        index->inode = original.st_ino;
+        return true;
+    }
+
+    GalleryScan readBatch(unsigned maxEntries)
+    {
+        if (!reader)
+            return GalleryScan::Failed;
+        for (unsigned i = 0; i < maxEntries; ++i)
+        {
+            errno = 0;
+            const dirent *entry = readdir(reader);
+            if (entry)
+            {
+                indexEntry(*index, reader, *entry);
+                continue;
+            }
+            const bool ok = errno == 0;
+            const int result = closedir(reader);
+            reader = nullptr;
+            if (!ok || result != 0)
+                return GalleryScan::Failed;
+
+            // An import or a directory replacement during iteration can yield
+            // a mixed listing. Reopen the entire path without following links.
+            const int fd = openVerifiedDirectory(index->directory.c_str(), index->device, index->inode);
+            if (fd < 0)
+                return GalleryScan::Failed;
+            struct stat finalInfo;
+            const bool stable = fstat(fd, &finalInfo) == 0 && sameFile(original, finalInfo);
+            close(fd);
+            return stable ? GalleryScan::Complete : GalleryScan::Failed;
+        }
+        return GalleryScan::Reading;
+    }
+};
+
+DirectoryScan synchronous;
+
+bool indexed(const GalleryCapture &shown)
+{
+    return shown.id >= 0 && shown.id < capacity && active.visible[shown.id] &&
+           shown.directoryDevice == active.device && shown.directoryInode == active.inode;
+}
+
+bool eraseFiles(const char *directory, const GalleryCapture &shown)
+{
+    const int fd = openVerifiedDirectory(directory, shown.directoryDevice, shown.directoryInode);
+    if (fd < 0)
+        return false;
+    // Preflight the entire displayed group before unlinking anything. A new,
+    // removed or replaced companion invalidates the confirmation.
+    GalleryCapture current;
+    bool ok = inspectCapture(fd, shown.id, current) && current.sameGroup(shown);
+    for (const auto &file : current.files)
+        if (file.st_mode && (file.st_nlink != 1 || file.st_dev != current.directoryDevice))
+            ok = false;
+    for (int i = 0; ok && i < GalleryCapture::Count; ++i)
+    {
+        if (!current.files[i].st_mode)
+            continue;
+        char name[16];
+        partName(name, shown.id, i);
+        struct stat info;
+        ok = fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+             sameFile(info, shown.files[i]) && unlinkat(fd, name, 0) == 0;
+    }
+    StorageError error;
+    if (ok)
+        ok = syncStorage(fd, error, true);
+    if (close(fd) != 0 || !ok)
+        return false;
+    // Never apply a successful delete to the index of a newly mounted card.
+    const int verified = openVerifiedDirectory(directory, shown.directoryDevice, shown.directoryInode);
+    if (verified < 0)
+        return false;
+    return close(verified) == 0;
+}
+
+void removeFromIndex(int id)
+{
+    active.occupied.reset(id);
+    active.visible.reset(id);
+    --active.total;
+    if (active.next == id + 1)
+        active.next = id;
+}
+
+// A late-mounted card may need the same directory setup as at boot.
+bool createAlbum(const std::string &path)
+{
+    const auto slash = path.rfind('/');
+    const auto leaf = path.substr(slash + 1);
+    if (leaf.empty() || leaf == "." || leaf == "..")
+        return false;
+    const auto parent = slash == std::string::npos ? "." : path.substr(0, slash ? slash : 1);
+    const int fd = openStorageDirectory(parent.c_str());
+    if (fd < 0)
+        return false;
+    const bool ok = mkdirat(fd, leaf.c_str(), 0755) == 0 || errno == EEXIST;
+    close(fd);
+    return ok;
+}
+
+// One I/O owner handles both scans and deletions. No worker access to the active
+// index, LVGL objects or the camera. Cancellation discards an obsolete result
+// even if its final readdir was still blocked when the user left the album.
+class GalleryIO
+{
+    struct Request
+    {
+        std::string directory;
+        void (*rescan)() = nullptr;
+        GalleryCapture shown;
+    };
+
+    std::thread worker;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::atomic<bool> cancelled{false};
+    bool scheduled = false, pending = false, stopping = false;
+    Request request;
+    std::unique_ptr<GalleryIndex> complete;
+    GalleryWork result = GalleryWork::Pending;
+
+    std::unique_ptr<GalleryIndex> scan(const Request &job)
+    {
+        for (int attempt = 0; attempt < 2 && !cancelled; ++attempt)
+        {
+            DirectoryScan next;
+            if (!next.begin(job.directory.c_str(), job.rescan) &&
+                (errno != ENOENT || !createAlbum(job.directory) || !next.begin(job.directory.c_str(), job.rescan)))
+                break;
+            while (!cancelled)
+            {
+                const auto state = next.readBatch(32);
+                if (state == GalleryScan::Complete)
+                    return std::move(next.index);
+                if (state == GalleryScan::Failed)
+                    break; // One retry for an MTP import that finished during the scan.
+            }
+        }
+        return {};
+    }
+
+    void run()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;)
+        {
+            wake.wait(lock, [this] { return pending || stopping; });
+            if (!pending)
+                return;
+            Request job = std::move(request);
+            pending = false;
+            cancelled = false;
+            lock.unlock();
+
+            const bool deleting = job.shown.id >= 0;
+            bool erased = false;
+            std::unique_ptr<GalleryIndex> listing;
+            if (deleting)
+                erased = eraseFiles(job.directory.c_str(), job.shown);
+            else
+            {
+                try { listing = scan(job); }
+                catch (const std::bad_alloc &) {} // A failed scan leaves the previous index intact.
+            }
+            lock.lock();
+            if (cancelled)
+                continue;
+            complete = std::move(listing);
+            if (deleting)
+                result = erased ? GalleryWork::Deleted : GalleryWork::DeleteFailed;
+            else
+                result = complete ? GalleryWork::Updated : GalleryWork::ScanFailed;
+        }
+    }
+
+public:
+    // Main-thread state. Scans are dispatched on the first poll so a camera
+    // writer still completing a reservation can finish before enumeration.
+    bool busy = false;
+    int deletingId = -1;
+
+    bool queue(const char *directory, void (*rescan)(), const GalleryCapture &shown = {})
+    {
+        if (busy || synchronous.reader || !directory || !*directory)
+            return false;
+        try
+        {
+            Request job{directory, rescan, shown};
+            if (!worker.joinable())
+                worker = std::thread(&GalleryIO::run, this);
+            std::lock_guard<std::mutex> lock(mutex);
+            request = std::move(job);
+            busy = true;
+            deletingId = shown.id;
+            result = GalleryWork::Pending;
+            scheduled = deletingId < 0;
+            if (!scheduled)
+            {
+                pending = true;
+                wake.notify_one();
+            }
+            return true;
+        }
+        catch (const std::system_error &) { return false; }
+        catch (const std::bad_alloc &) { return false; }
+    }
+
+    void cancelScan()
+    {
+        if (!busy || deletingId >= 0)
+            return;
+        std::lock_guard<std::mutex> lock(mutex);
+        cancelled = true;
+        scheduled = pending = busy = false;
+        complete.reset();
+        request = {};
+    }
+
+    GalleryWork poll()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!busy)
+            return GalleryWork::ScanFailed;
+        if (result == GalleryWork::Pending)
+        {
+            if (scheduled)
+            {
+                scheduled = false;
+                pending = true;
+                wake.notify_one();
+            }
+            return result;
+        }
+        if (result == GalleryWork::Updated)
+        {
+            if (active.device == complete->device && active.inode == complete->inode &&
+                active.visible == complete->visible)
+                result = GalleryWork::Unchanged;
+            active = std::move(*complete);
+            complete.reset();
+        }
+        else if (result == GalleryWork::Deleted)
+            removeFromIndex(deletingId);
+        busy = false;
+        deletingId = -1;
+        return result;
+    }
+
+    bool stop()
+    {
+        if (!worker.joinable())
+            return true;
+        cancelScan();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+            wake.notify_one();
+        }
+        worker.join();
+        stopping = false;
+        // A confirmed deletion is never cancelled, including on power-off.
+        return deletingId < 0 || poll() == GalleryWork::Deleted;
+    }
+
+    ~GalleryIO() { stop(); }
+} io;
 } // namespace
 
 bool beginGalleryScan(const char *directory, void (*requestRescan)())
 {
-    cancelGalleryScan();
-    const int fd = openStorageDirectory(directory);
-    if (fd < 0)
+    if (io.busy)
         return false;
-    struct stat info;
-    if (fstat(fd, &info) != 0 || !(reader = fdopendir(fd)))
-    {
-        close(fd);
-        return false;
-    }
-    pending->directory = directory;
-    pending->device = info.st_dev;
-    pending->inode = info.st_ino;
-    pending->requestRescan = requestRescan;
-    pending->occupied.reset();
-    pending->visible.reset();
-    pending->next = pending->total = 0;
-    return true;
+    synchronous.cancel();
+    return synchronous.begin(directory, requestRescan);
 }
 
 GalleryScan scanGalleryBatch(unsigned maxEntries)
 {
-    if (!reader)
-        return GalleryScan::Failed;
-    for (unsigned i = 0; i < maxEntries; ++i)
-    {
-        errno = 0;
-        dirent *entry = readdir(reader);
-        if (!entry)
-        {
-            const bool ok = errno == 0;
-            const int result = closedir(reader);
-            reader = nullptr;
-            struct stat info;
-            if (!ok || result != 0 || lstat(pending->directory.c_str(), &info) != 0 ||
-                info.st_dev != pending->device || info.st_ino != pending->inode)
-                return GalleryScan::Failed;
-            std::swap(active, pending);
-            return GalleryScan::Complete;
-        }
-        indexEntry(*entry);
-    }
-    return GalleryScan::Reading;
+    const auto result = synchronous.readBatch(maxEntries);
+    if (result == GalleryScan::Complete)
+        active = std::move(*synchronous.index);
+    if (result != GalleryScan::Reading)
+        synchronous.cancel();
+    return result;
 }
 
 void cancelGalleryScan()
 {
-    if (reader)
-        closedir(reader);
-    reader = nullptr;
+    synchronous.cancel();
+    io.cancelScan();
 }
 
 bool galleryIndexBusy()
 {
-    return reader != nullptr;
+    return io.busy || synchronous.reader;
+}
+
+bool queueGalleryScan(const char *directory, void (*requestRescan)())
+{
+    return io.queue(directory, requestRescan);
+}
+
+bool queueGalleryDelete(const GalleryCapture &shown)
+{
+    return indexed(shown) && io.queue(active.directory.c_str(), nullptr, shown);
+}
+
+GalleryWork pollGalleryWork()
+{
+    return io.poll();
+}
+
+bool stopGalleryWork()
+{
+    cancelGalleryScan();
+    return io.stop();
 }
 
 bool readFiles(const char *directory)
@@ -263,17 +559,17 @@ bool readFiles(const char *directory)
 
 int getTotalImages()
 {
-    return active->total;
+    return active.total;
 }
 
 int getLastImageID()
 {
-    int id = active->next;
+    int id = active.next;
     for (int n = 0; n < capacity; ++n, ++id)
     {
         if (id == capacity)
             id = 0;
-        if (!active->occupied[id])
+        if (!active.occupied[id])
             return id;
     }
     return capacity;
@@ -289,11 +585,21 @@ int getPrevImage(int current)
     return navigate(current, -1);
 }
 
+int getImagePosition(int id)
+{
+    if (id < 0 || id >= capacity || !active.visible[id])
+        return 0;
+    int position = 1;
+    for (int i = 0; i < id; ++i)
+        position += active.visible[i];
+    return position;
+}
+
 CaptureTarget allocateCaptureTarget()
 {
-    if (reader)
+    if (galleryIndexBusy())
         return {};
-    const int fd = openIndexedDirectory();
+    const int fd = openVerifiedDirectory(active.directory.c_str(), active.device, active.inode);
     if (fd < 0)
     {
         rescanDirectory();
@@ -327,11 +633,11 @@ CaptureTarget allocateCaptureTarget()
                 return {};
             }
         }
-        active->occupied.set(id);
-        active->next = id + 1;
+        active.occupied.set(id);
+        active.next = id + 1;
         if (!occupied)
         {
-            CaptureTarget result(active->directory + "/" + base);
+            CaptureTarget result(active.directory + "/" + base);
             if (!result.pin(fd))
                 return {};
             return result;
@@ -408,34 +714,8 @@ bool galleryCaptureMatches(const char *directory, const GalleryCapture &shown)
 
 bool deleteGalleryCapture(const GalleryCapture &shown)
 {
-    const int id = shown.id;
-    if (reader || id < 0 || id >= capacity || !active->visible[id])
+    if (galleryIndexBusy() || !indexed(shown) || !eraseFiles(active.directory.c_str(), shown))
         return false;
-    const int fd = openIndexedDirectory();
-    if (fd < 0)
-        return false;
-
-    // Preflight the entire displayed group before unlinking anything. A new, removed or
-    // replaced companion also invalidates the confirmation, even if the JPEG is unchanged.
-    GalleryCapture current;
-    bool ok = inspectCapture(fd, id, current) && current.sameGroup(shown);
-    const auto base = captureName(id);
-    for (int i = 0; ok && i < GalleryCapture::Count; ++i)
-    {
-        if (!current.files[i].st_mode)
-            continue;
-        const auto name = base + extensions[i];
-        struct stat info;
-        ok = fstatat(fd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0 &&
-             sameFile(info, shown.files[i]) && unlinkat(fd, name.c_str(), 0) == 0;
-    }
-    close(fd);
-    if (!ok)
-        return false;
-    active->occupied.reset(id);
-    active->visible.reset(id);
-    --active->total;
-    if (active->next == id + 1)
-        active->next = id;
+    removeFromIndex(shown.id);
     return true;
 }

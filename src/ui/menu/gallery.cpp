@@ -176,6 +176,10 @@ thermal::Review review;
 lv_timer_t *indexTimer = nullptr;
 lv_timer_t *frameTimer = nullptr;
 bool haveIndex = false;
+bool userSelected = false;
+int pendingDelete = -1;
+bool deleteFailed = false;
+uint32_t deleteFailedAt;
 lv_obj_t *fullscreen = nullptr;
 lv_obj_t *deleteButton = nullptr;
 bool dirty[5];
@@ -198,6 +202,7 @@ typedef enum
     GALLERY_STATE_LIST,
     GALLERY_STATE_FULLSCREEN,
     GALLERY_STATE_MENU,
+    GALLERY_STATE_DELETING,
 } gallery_state_t;
 #define GALLERY_CARD_SHOW_Y -13
 #define GALLERY_CARD_HIDE_Y -43
@@ -337,11 +342,11 @@ static void updateGalleryFrame(lv_timer_t *)
     }
 }
 
-static void image_obj_create()
+static void image_obj_create(int selected)
 {
     image_pointer_left = image_spare_left;
     for (int i = 3; i >= 0; --i)
-        image_src_id[i] = i < image_spare_left ? -1 : getPrevImage(i == 3 ? -1 : image_src_id[i + 1]);
+        image_src_id[i] = i < image_spare_left ? -1 : i == 3 ? selected : getPrevImage(image_src_id[i + 1]);
     image_src_id[4] = -1;
     for (int i = 0; i < 5; ++i)
     {
@@ -465,8 +470,14 @@ static void rescanGallery(const char *message)
     camera_notice(message);
 }
 
+static void stopIndexTimer();
+
 static void menu_gallery_hide()
 {
+    // Cancel an optional refresh immediately. A first index or a confirmed
+    // delete keeps running for the camera even after the user presses Back.
+    if (haveIndex && pendingDelete < 0)
+        stopIndexTimer();
     releaseGalleryCards();
     card_gallery.move(0, GALLERY_CARD_HIDE_Y);
     lv_obj_del_delayed(card_gallery.obj, MY_MOVE_ANIM_DEFAULT_TIME);
@@ -474,6 +485,41 @@ static void menu_gallery_hide()
     lbl_fileid = nullptr;
     current_state = GALLERY_STATE_CLOSED;
     current_mode = MODE_MAINPAGE;
+}
+
+static void updateIndex(lv_timer_t *);
+
+static bool enableIndexTimer()
+{
+    if (!indexTimer)
+        indexTimer = lv_timer_create(updateIndex, 5, nullptr);
+    else
+    {
+        lv_timer_set_period(indexTimer, 5);
+        lv_timer_reset(indexTimer);
+    }
+    return indexTimer != nullptr;
+}
+
+static void stopIndexTimer()
+{
+    if (indexTimer)
+        lv_timer_del(indexTimer);
+    indexTimer = nullptr;
+    cancelGalleryScan();
+}
+
+static void reportDeleteError()
+{
+    deleteFailed = true;
+    deleteFailedAt = lv_tick_get();
+    if (current_state == GALLERY_STATE_CLOSED)
+    {
+        startGalleryIndex();
+        camera_notice("DELETE ERROR");
+    }
+    else
+        rescanGallery("DELETE ERROR");
 }
 
 static void createDeleteButton()
@@ -500,87 +546,115 @@ static void createDeleteButton()
             return;
         }
         closeDeleteButton();
-        if (!deleteGalleryCapture(displayed[centerObject()]))
+        const auto &shown = displayed[centerObject()];
+        if (!enableIndexTimer() || !queueGalleryDelete(shown))
         {
-            // MTP may have replaced the displayed group while the dialog was open.
-            rescanGallery("DELETE ERROR");
+            reportDeleteError();
             return;
         }
-        review.forget(displayed[centerObject()].id);
-        totalImages = getTotalImages();
-        if (!totalImages)
-            menu_gallery_hide();
-        else
-            image_obj_slide_right(true);
+        pendingDelete = shown.id;
+        current_state = GALLERY_STATE_DELETING;
+        lv_label_set_text(lbl_fileid, "Deleting...");
     }, LV_EVENT_CLICKED, nullptr);
 }
 
-static void stopIndexTimer()
+static bool showCards(int selected = -1)
 {
-    if (indexTimer)
-        lv_timer_del(indexTimer);
-    indexTimer = nullptr;
-    cancelGalleryScan();
+    totalImages = getTotalImages();
+    if (!totalImages || !decoder.start())
+        return false;
+    frameTimer = lv_timer_create(updateGalleryFrame, 5, nullptr);
+    if (!frameTimer)
+        return false;
+    centerImageID = getImagePosition(selected);
+    if (!centerImageID)
+    {
+        centerImageID = totalImages;
+        selected = getPrevImage(-1);
+    }
+    image_spare_left = totalImages < 4 ? 4 - totalImages : 0;
+    image_obj_create(selected);
+    lv_obj_move_foreground(card_gallery.obj);
+    lv_label_set_text_fmt(lbl_fileid, "%d/%d", centerImageID, totalImages);
+    current_state = GALLERY_STATE_LIST;
+    return true;
 }
 
-static bool openGalleryDirectory()
+static void finishDelete(bool ok)
 {
-    if (beginGalleryScan(GALLERY_PATH, startGalleryIndex))
-        return true;
-    // A late-mounted card may need the same directory setup as at boot.
-    return errno == ENOENT && mkdir(GALLERY_PATH, 0755) == 0 &&
-           beginGalleryScan(GALLERY_PATH, startGalleryIndex);
+    const int deleted = pendingDelete;
+    pendingDelete = -1;
+    stopIndexTimer();
+    if (!ok)
+    {
+        reportDeleteError();
+        return;
+    }
+    deleteFailed = false;
+    review.forget(deleted);
+    if (current_state == GALLERY_STATE_SCANNING)
+    {
+        // The user backed out and reopened the album while deletion was running.
+        startGalleryIndex();
+        return;
+    }
+    if (current_state != GALLERY_STATE_DELETING)
+        return;
+    totalImages = getTotalImages();
+    if (!totalImages)
+        menu_gallery_hide();
+    else
+    {
+        current_state = GALLERY_STATE_LIST;
+        image_obj_slide_right(true);
+    }
 }
 
 static void updateIndex(lv_timer_t *timer)
 {
     // A collision can request a rescan from the camera page. Don't discard an
     // in-flight writer's reservation before its first file has appeared.
-    if (haveIndex && current_state == GALLERY_STATE_CLOSED && camera_media_busy())
+    if (global_poweroff_request ||
+        (haveIndex && current_state == GALLERY_STATE_CLOSED && camera_media_busy()))
     {
         lv_timer_set_period(timer, 50);
         return;
     }
-    GalleryScan result = GalleryScan::Failed;
-    if (galleryIndexBusy() || openGalleryDirectory())
-    {
-        const uint32_t start = lv_tick_get();
-        // Yield between batches even on filesystems that must stat DT_UNKNOWN entries.
-        for (int i = 0; i < 128; ++i)
-        {
-            result = scanGalleryBatch(16);
-            if (result != GalleryScan::Reading || lv_tick_elaps(start) >= 2)
-                break;
-        }
-    }
-    if (result == GalleryScan::Reading)
+
+    // Never replace a list underneath a fullscreen photo or a modal control.
+    if (current_state == GALLERY_STATE_FULLSCREEN || current_state == GALLERY_STATE_MENU)
+        return;
+    if (!galleryIndexBusy())
+        queueGalleryScan(GALLERY_PATH, startGalleryIndex);
+    const GalleryWork result = pollGalleryWork();
+    if (result == GalleryWork::Pending)
     {
         lv_timer_set_period(timer, 5);
         return;
     }
-    if (result == GalleryScan::Complete)
-        haveIndex = true;
+    if (pendingDelete >= 0)
+    {
+        finishDelete(result == GalleryWork::Deleted);
+        return;
+    }
+    haveIndex = result == GalleryWork::Updated || result == GalleryWork::Unchanged;
     if (haveIndex)
         stopIndexTimer();
     else
         lv_timer_set_period(timer, 3000); // A card unavailable at boot may become ready later.
 
-    if (current_state != GALLERY_STATE_SCANNING)
+    if (current_state == GALLERY_STATE_CLOSED)
         return;
-    totalImages = getTotalImages();
-    if (result != GalleryScan::Complete || !totalImages || !decoder.start())
+    const bool cached = current_state == GALLERY_STATE_LIST;
+    if (cached && result == GalleryWork::Unchanged)
+        return;
+    const int selected = cached && userSelected ? image_src_id[centerObject()] : -1;
+    releaseGalleryCards();
+    if (!haveIndex || !showCards(selected))
     {
-        camera_notice(result == GalleryScan::Complete && !totalImages ? "GALLERY EMPTY" : "GALLERY ERROR");
+        camera_notice(haveIndex && !getTotalImages() ? "GALLERY EMPTY" : "GALLERY ERROR");
         menu_gallery_hide();
-        return;
     }
-    centerImageID = totalImages;
-    image_spare_left = totalImages < 4 ? 4 - totalImages : 0;
-    image_obj_create();
-    lv_obj_move_foreground(card_gallery.obj);
-    lv_label_set_text_fmt(lbl_fileid, "%d/%d", centerImageID, totalImages);
-    current_state = GALLERY_STATE_LIST;
-    frameTimer = lv_timer_create(updateGalleryFrame, 5, nullptr);
 }
 } // namespace
 
@@ -595,11 +669,14 @@ void startGalleryIndex()
 {
     if (galleryIndexBusy())
         return;
-    openGalleryDirectory();
-    if (!indexTimer)
-        indexTimer = lv_timer_create(updateIndex, 5, nullptr);
-    else
-        lv_timer_set_period(indexTimer, 5);
+    if (!enableIndexTimer())
+    {
+        camera_notice("GALLERY ERROR");
+        if (current_state == GALLERY_STATE_SCANNING)
+            menu_gallery_hide();
+        return;
+    }
+    queueGalleryScan(GALLERY_PATH, startGalleryIndex);
 }
 
 bool stopGallery()
@@ -613,7 +690,10 @@ bool stopGallery()
         menu_gallery_hide();
     const bool csvSaved = review.stop();
     decoder.stop();
-    return csvSaved;
+    const bool deleted = stopGalleryWork() && !(deleteFailed && lv_tick_elaps(deleteFailedAt) < 2000);
+    deleteFailed = false;
+    pendingDelete = -1;
+    return csvSaved && deleted;
 }
 
 void menu_gallery_show()
@@ -631,7 +711,12 @@ void menu_gallery_show()
     lbl_fileid = lv_label_create(card_gallery.obj);
     lv_obj_set_align(lbl_fileid, LV_ALIGN_TOP_MID);
     lv_label_set_text(lbl_fileid, "Scanning...");
+    userSelected = false;
     startGalleryIndex();
+    // Let the decoder open the selected cover immediately from the last good
+    // index. The fresh listing will reconcile any additions and removals.
+    if (current_state == GALLERY_STATE_SCANNING && haveIndex && pendingDelete < 0 && getTotalImages())
+        showCards();
 }
 
 void menu_gallery_loop(bool back)
@@ -647,13 +732,9 @@ void menu_gallery_loop(bool back)
     case GALLERY_STATE_CLOSED:
         return;
     case GALLERY_STATE_SCANNING:
+    case GALLERY_STATE_DELETING:
         if (back)
-        {
-            // Keep an unfinished initial scan running for the camera on the main page.
-            if (haveIndex)
-                stopIndexTimer();
             menu_gallery_hide();
-        }
         return;
     case GALLERY_STATE_FULLSCREEN:
         if (fullscreen && !playing && review.input(GALLERY_PATH, direction, enter, back, menu))
@@ -682,6 +763,8 @@ void menu_gallery_loop(bool back)
         {
             if (review.exporting())
                 camera_notice("CSV BUSY");
+            else if (galleryIndexBusy())
+                camera_notice("GALLERY SCANNING");
             else if (dirty[centerObject()])
                 camera_notice("IMAGE LOADING");
             else
@@ -690,6 +773,7 @@ void menu_gallery_loop(bool back)
         }
         if (enter)
         {
+            userSelected = true;
             current_state = GALLERY_STATE_FULLSCREEN;
             requestedId = image_src_id[centerObject()];
             lastFrameAt = lv_tick_get();
@@ -698,6 +782,8 @@ void menu_gallery_loop(bool back)
         }
         break;
     }
+    if (direction)
+        userSelected = true;
     if (direction > 0)
         image_obj_slide_right(false);
     else if (direction < 0)

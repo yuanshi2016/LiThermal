@@ -359,9 +359,14 @@ static void checkGallery()
     key(2);
     enter();
     assert(deleteButton && access("CAP00000.jpeg", F_OK) == 0);
-    // The release deletes the last photo before the next control tick.
+    // The release accepts deletion. Completion may return on a later tick.
     // The same Enter press must not take a new photo on the main page.
     enter(false);
+    for (int i = 0; i < 2000 && current_mode != MODE_MAINPAGE; ++i)
+    {
+        advance();
+        usleep(1000);
+    }
     checkGroup(MODE_MAINPAGE, 0);
     assert(photos == 2 && access("CAP00000.jpeg", F_OK) != 0);
     enter();
