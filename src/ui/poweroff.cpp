@@ -5,10 +5,9 @@ static void doPoweroff()
     printf("Poweroff!\n");
     global_poweroff_request = true;
 }
-bool poweroff_started = true;
+static bool poweroff_started = false;
 static MyCard mycardPower;
 static lv_obj_t *blackOverlay = NULL;
-static int32_t animation_opa = 0;
 static lv_obj_t *lbl_power_off_prompt = NULL;
 static void lv_ui_poweroff()
 {
@@ -23,67 +22,60 @@ static void lv_ui_poweroff()
     lv_obj_set_style_bg_color(blackOverlay, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_color(mycardPower.obj, lv_color_hex(0x000000), 0);
     lv_obj_clear_flag(mycardPower.obj, LV_OBJ_FLAG_SCROLLABLE);
-    if (lbl_power_off_prompt == NULL || (lv_obj_is_valid(lbl_power_off_prompt) == false))
-    {
-        lbl_power_off_prompt = lv_label_create(mycardPower.obj);
-        lv_obj_set_style_text_font(lbl_power_off_prompt, &ui_font_chinese16, 0);
-        lv_obj_center(lbl_power_off_prompt);
-    }
+    lbl_power_off_prompt = lv_label_create(mycardPower.obj);
+    lv_obj_set_style_text_font(lbl_power_off_prompt, &ui_font_chinese16, 0);
+    lv_obj_center(lbl_power_off_prompt);
     mycardPower.show(CARD_ANIM_NONE);
     mycardPower.move(10, 10, false);
-    mycardPower.size(140, 40);
     lv_obj_move_foreground(mycardPower.obj);
     lv_obj_move_background(blackOverlay);
-    lv_timer_create([](lv_timer_t *timer)
-                    {
-        if (animation_opa < 0)
-            animation_opa = 0;
-        if (animation_opa > 255)
-            animation_opa = 255;
-        lv_obj_set_style_opa(blackOverlay, animation_opa, 0);
-        lv_label_set_text_fmt(lbl_power_off_prompt, "长按 %d 秒后关机", ((255 - animation_opa) >> 6) + 1);
-        if (poweroff_started)
-        {
-            if (animation_opa == 255)
-            {
-                lv_label_set_text(lbl_power_off_prompt, "正在关机");
-                lv_obj_fade_out(mycardPower.obj, 500, 0);
-                doPoweroff();
-                lv_timer_del(timer);
-                return;
-            }
-            else
-            {
-                animation_opa += 2;
-            }
-        }
-        else
-        {
-            if (animation_opa == 0)
-            {
-                animation_opa = 0;
-                lv_obj_del(blackOverlay);
-                blackOverlay = NULL;
-                mycardPower.size(0, 0);
-                lv_timer_del(timer);
-                return;
-            }
-            else
-            {
-                animation_opa -= 8;
-            }
-        } }, 25, NULL);
 }
 
-void refresh_poweroff_key()
+void refresh_poweroff_key(uint64_t now)
 {
-    if (HAL::key_pressed[0] == true)
+    // Use the monotonic time of the current input snapshot. Animation
+    // progress cannot authorize shutdown, even if a timer ran late.
+    constexpr uint64_t holdMs = 4000;
+    static uint64_t changedAt;
+    if (HAL::key_pressed[0])
     {
-        poweroff_started = true;
-        lv_ui_poweroff();
+        // A release and a fresh press may both have arrived between polls.
+        if (!poweroff_started || HAL::key_press_event[0])
+        {
+            poweroff_started = true;
+            changedAt = now;
+            lv_ui_poweroff();
+            mycardPower.size(140, 40);
+        }
+        const auto elapsed = now - changedAt;
+        if (elapsed >= holdMs)
+        {
+            lv_obj_set_style_opa(blackOverlay, LV_OPA_COVER, 0);
+            lv_label_set_text(lbl_power_off_prompt, "正在关机");
+            lv_obj_fade_out(mycardPower.obj, 500, 0);
+            doPoweroff();
+            return;
+        }
+        lv_obj_set_style_opa(blackOverlay, elapsed * LV_OPA_COVER / holdMs, 0);
+        const int seconds = (holdMs - elapsed + 999) / 1000;
+        lv_label_set_text_fmt(lbl_power_off_prompt, "长按 %d 秒后关机", seconds);
+        return;
     }
-    else
+    if (!blackOverlay)
+        return;
+    if (poweroff_started)
     {
         poweroff_started = false;
+        changedAt = now;
+        mycardPower.size(0, 0);
+    }
+    const int opacity = lv_obj_get_style_opa(blackOverlay, 0);
+    lv_obj_set_style_opa(blackOverlay, opacity > 8 ? opacity - 8 : 0, 0);
+    if (opacity <= 8 && now - changedAt >= MY_SIZE_ANIM_DEFAULT_TIME)
+    {
+        lv_obj_del(blackOverlay);
+        blackOverlay = nullptr;
+        mycardPower.del(CARD_ANIM_NONE);
+        lbl_power_off_prompt = nullptr;
     }
 }

@@ -1,0 +1,92 @@
+name: Verify LiThermal
+
+"on": workflow_dispatch
+
+permissions:
+  contents: read
+
+env:
+  LITHERMAL_APP_REV: ${{ github.sha }}
+  LITHERMAL_SDK_REV: 13c313bae173ac08de3ab65ee1261334d6c54697
+  JOBS: "3"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  host:
+    name: Host / ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [normal, asan, ubsan]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare host compiler and media libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake python3 \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev librlottie-dev
+      - name: Run native tests
+        run: bash tools/test_host.sh "${{ matrix.mode }}"
+
+  arm:
+    name: ARM / QEMU and package
+    needs: host
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out the pinned compiler
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: yuanshi2016/LiThermal_Compiler
+          ref: ${{ env.LITHERMAL_SDK_REV }}
+          path: LiThermal_Compiler
+          persist-credentials: false
+      - name: Prepare cross-build tools
+        run: |
+          test "$(git -C LiThermal_Compiler rev-parse HEAD)" = "$LITHERMAL_SDK_REV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake qemu-user
+      - name: Run ARM tests with the SDK libraries
+        run: bash tools/test_arm_wsl.sh LiThermal_Compiler
+      - name: Build and verify the package
+        id: package
+        run: |
+          set -euo pipefail
+          out=$(mktemp -d)
+          check=$(mktemp -d)
+          bash tools/build_wsl.sh LiThermal_Compiler "$out"
+          packages=("$out"/LiThermal-armhf.*/LiThermal-armhf.tar.gz)
+          test "${#packages[@]}" = 1
+          test -s "${packages[0]}"
+          tar -xzf "${packages[0]}" -C "$check"
+          (cd "$check" && sha256sum --check --strict SHA256SUMS)
+          sha256sum --check --strict --quiet "$check/source.sha256"
+          for name in LiThermal BSOD thermalcamera.sh; do
+            test -s "$check/UDISK/$name"
+            test -x "$check/UDISK/$name"
+          done
+          cmp src/fonts/LICENSE-tools.txt "$check/LICENSE-tools.txt"
+          grep -Fxq "app_base=$LITHERMAL_APP_REV" "$check/build-info.txt"
+          grep -Fxq 'app_source=git' "$check/build-info.txt"
+          grep -Fxq "sdk_commit=$LITHERMAL_SDK_REV" "$check/build-info.txt"
+          cd "$(dirname "${packages[0]}")"
+          sha256sum LiThermal-armhf.tar.gz > LiThermal-armhf.tar.gz.sha256
+          sha256sum --check --strict LiThermal-armhf.tar.gz.sha256
+          echo "directory=$PWD" >> "$GITHUB_OUTPUT"
+      - name: Upload verified package and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: LiThermal-armhf-${{ github.sha }}
+          path: ${{ steps.package.outputs.directory }}
+          compression-level: 0
+          if-no-files-found: error

@@ -4,6 +4,11 @@
 
 namespace timeline
 {
+// Apply the same byte-wise CRC to a stream of packets or CSV batches. This
+// checks accidental edits while a recording is being appended.
+uint32_t checksum(const uint8_t *data, unsigned size, uint32_t previous = 0);
+bool verifyChecksum(int fd, int64_t bytes, uint32_t expected);
+
 // Captured at packet admission. The disk worker must never substitute a later
 // reading for this frame, even when it has been stalled for several seconds.
 struct Moment
@@ -33,6 +38,7 @@ private:
     MediaIdentity file;
     std::string name;
     uint64_t start = 0, previous = 0, frames = 0, videoEnd = 0;
+    uint32_t streamCrc = 0;
     char buffer[4096];
     size_t used = 0;
     bool flush();

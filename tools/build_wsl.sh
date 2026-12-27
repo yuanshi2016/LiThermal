@@ -21,15 +21,17 @@ git -C "$compiler" archive "$revision" -- target toolchain-sunxi-musl thermalcam
 inputs=(CMakeLists.txt toolchain.cmake include src linux_include rlottie_inc libs tools/BSOD.c)
 if [[ -n "${LITHERMAL_APP_REV:-}" ]]; then
     source_kind=git
+    version=${base:0:12}
     git -C "$src" archive "$base" -- "${inputs[@]}" | tar -xf - -C "$work/source"
 else
     source_kind=working_tree
+    version=${base:0:9}+dev
     (cd "$src" && cp -R --parents -- "${inputs[@]}" "$work/source/")
 fi
 export STAGING_DIR="$work/sdk/target"
 prefix="$work/sdk/toolchain-sunxi-musl/toolchain/bin/arm-openwrt-linux-"
 cmake -S "$work/source" -B "$work/build" -DROOTPATH="$work/sdk" \
-    -DCMAKE_TOOLCHAIN_FILE="$work/source/toolchain.cmake"
+    -DCMAKE_TOOLCHAIN_FILE="$work/source/toolchain.cmake" -DLITHERMAL_REVISION="$version"
 cmake --build "$work/build" --target LiThermal --parallel "$jobs"
 
 package="$work/package"

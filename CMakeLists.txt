@@ -16,6 +16,9 @@ set(LV_CONF_PATH "../../include/lv_conf.h")	#设置lv_conf.h的路径
 
 add_executable(${PROJECT_NAME} ${SRC_DIR_LIST})
 target_compile_options(${PROJECT_NAME} PRIVATE -Werror=return-type)
+if(DEFINED LITHERMAL_REVISION)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE LITHERMAL_REVISION="${LITHERMAL_REVISION}")
+endif()
 target_include_directories(${PROJECT_NAME} PUBLIC ${PROJECT_SOURCE_DIR})
 target_include_directories(${PROJECT_NAME} PUBLIC include)
 target_include_directories(${PROJECT_NAME} PUBLIC linux_include)

@@ -3,7 +3,10 @@
 void camera_ui_init();
 void camera_ui_update();
 void camera_reset_peak();
+void camera_export_diagnostics();
 void camera_notice(const char *text);
+void camera_save_error(const char *text);
+bool camera_recent_save_error();
 bool camera_media_busy();
 bool galleryCoversPreview();
 void camera_take_photo_from_stream();

@@ -11,17 +11,34 @@ extern "C" {
 
 namespace timeline
 {
+uint32_t checksum(const uint8_t *data, unsigned size, uint32_t previous)
+{
+    return av_crc(av_crc_get_table(AV_CRC_32_IEEE_LE), previous ^ UINT32_MAX, data, size) ^ UINT32_MAX;
+}
+
+bool verifyChecksum(int fd, int64_t bytes, uint32_t expected)
+{
+    uint8_t block[16384];
+    uint32_t crc = 0;
+    for (int64_t offset = 0; offset < bytes;)
+    {
+        const auto n = pread(fd, block, std::min<int64_t>(sizeof(block), bytes - offset), offset);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return false;
+        crc = checksum(block, static_cast<unsigned>(n), crc);
+        offset += n;
+    }
+    return bytes > 0 && crc == expected;
+}
+
 namespace
 {
 constexpr char header[] = "frame,elapsed_ms,frame_bytes,video_end,frame_crc32,sample_seq,age_ms,status,"
                           "max_c,min_c,mean_c,max_x,max_y,min_x,min_y\r\n";
 constexpr size_t maxLine = 256;
 constexpr uint32_t maxDelay = 10000; // Reject corrupt timestamps that would stall playback.
-
-uint32_t checksum(const uint8_t *data, unsigned size)
-{
-    return av_crc(av_crc_get_table(AV_CRC_32_IEEE_LE), UINT32_MAX, data, size) ^ UINT32_MAX;
-}
 
 bool valid(const temperature_point_t &value)
 {
@@ -138,6 +155,7 @@ bool Writer::open(const CaptureTarget &base)
     file = {};
     used = 0;
     previous = frames = videoEnd = 0;
+    streamCrc = 0;
     if (fd < 0 || !file.remember(fd, 0) || !file.matches(target.directoryFd(), name))
         return fail();
     return true;
@@ -201,6 +219,7 @@ bool Writer::flush()
             file.rollback(dir, name, buffer, written);
         return fail();
     }
+    streamCrc = checksum(reinterpret_cast<const uint8_t *>(buffer), used, streamCrc);
     used = 0;
     return true;
 }
@@ -229,9 +248,12 @@ bool Writer::finish()
         return false;
     StorageError error;
     const int dir = target.directoryFd();
-    const bool synced = syncStorage(fd, error) && file.matchesDescriptor(fd);
+    // A concurrent edit to an earlier batch can share the timestamp of our
+    // own last write. Check the complete sidecar before reporting success.
+    const bool synced = syncStorage(fd, error) && file.matchesDescriptor(fd) &&
+                        verifyChecksum(fd, file.file.st_size, streamCrc) && file.matchesDescriptor(fd);
     const bool ok = ::close(fd) == 0 && synced && syncStorage(dir, error, true) &&
-                    target.current() && file.matches(dir, name);
+                    file.matches(dir, name) && target.current();
     fd = -1;
     target = {};
     return ok;

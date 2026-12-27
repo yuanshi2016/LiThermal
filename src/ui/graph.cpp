@@ -57,6 +57,14 @@ static MyCard card;
 #define GRAPH_SIZE_SMALL false
 #define GRAPH_SIZE_LAEGE true
 static bool is_showed = false;
+static bool hidden_by_view = false;
+static bool graphCovered()
+{
+    // The display sampler stops in the menus. Let one break mark the gap
+    // without scrolling a full graph of empty points over the user's history.
+    return (current_mode != MODE_MAINPAGE && current_mode != MODE_CAMERA_SETTINGS) ||
+           HAL::screenBlank();
+}
 static int graph_hide_pos[4][2] = {
     {-260, 10},
     {330, 10},
@@ -125,6 +133,11 @@ const int graph_data_interval_table[7] = {
 
 void widget_graph_updateSettings()
 {
+    if (hidden_by_view || graphCovered())
+    {
+        lv_timer_pause(chartTimer);
+        return;
+    }
     resizeGraph(globalSettings.graphSize);
     if (is_showed == false && globalSettings.enableGraph)
         showGraph();
@@ -168,22 +181,22 @@ void widget_graph_create()
     card.show(CARD_ANIM_NONE);
 }
 
-static bool hidden_by_view = false;
 void widget_graph_check_visibility()
 {
     // Even a short drop between two slow chart ticks must break the line.
     if (lastPointValid && uiTemperature.state != TemperatureState::Valid)
         addGap();
-    const bool hidden = current_mode == MODE_GALLERY || current_mode == MODE_GALLERY_MENU;
+    const bool hidden = graphCovered();
     if (hidden_by_view && !hidden)
     {
-        widget_graph_updateSettings();
         hidden_by_view = false;
+        widget_graph_updateSettings();
     }
     if (!hidden_by_view && hidden)
     {
         lv_timer_pause(chartTimer);
-        hideGraph(200);
+        if (is_showed)
+            hideGraph(HAL::screenBlank() ? 0 : 200);
         hidden_by_view = true;
     }
 }

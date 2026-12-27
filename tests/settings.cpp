@@ -10,10 +10,12 @@
 #include <string>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 static const char *current = SETTINGS_PATH;
 static const char *backup = SETTINGS_PATH ".bak";
+static const char *profileName = SETTINGS_PATH ".user";
 
 static std::string bytes(const char *name)
 {
@@ -28,6 +30,104 @@ static void put(const char *name, const std::string &data)
     out << data;
     out.close();
     assert(out);
+}
+
+// Simulate a host writing a valid primary during the temporary file sync.
+static const std::string *editOnSync;
+extern "C" int fsync(int fd)
+{
+    if (editOnSync)
+    {
+        const auto copy = editOnSync;
+        editOnSync = nullptr;
+        put(current, *copy);
+    }
+    return static_cast<int>(syscall(SYS_fsync, fd));
+}
+
+static void latePrimary()
+{
+    settings_load();
+    assert(settings_write(globalSettings));
+    const auto first = bytes(current);
+    globalSettings.brightness = 212;
+    assert(settings_write(globalSettings));
+    const auto changed = bytes(current);
+    assert(bytes(backup) == first && changed != first);
+    assert(unlink(current) == 0);
+    settings_load();
+    assert(settings_source() == SettingsSource::Recovered);
+    put(current, changed);
+    assert(!settings_write(globalSettings));
+    assert(bytes(current) == changed && bytes(backup) == first);
+    assert(unlink(current) == 0 && symlink(backup, current) == 0);
+    settings_load();
+    assert(settings_source() == SettingsSource::Unavailable && unlink(current) == 0);
+    put(current, changed);
+    assert(!settings_write(globalSettings) && bytes(current) == changed && bytes(backup) == first);
+
+    settings_load();
+    globalSettings.brightness = 123;
+    put(current, first); // Same inode and length, different valid record.
+    assert(!settings_write(globalSettings) && bytes(current) == first);
+    settings_load();
+    globalSettings.brightness = 201;
+    put("late", first);
+    assert(rename("late", current) == 0); // Even an identical replacement needs a fresh load.
+    assert(!settings_write(globalSettings) && bytes(current) == first);
+    settings_load();
+    globalSettings.brightness = 215;
+    editOnSync = &changed;
+    assert(!settings_write(globalSettings) && !editOnSync && bytes(current) == changed);
+    settings_load();
+    globalSettings.brightness = 216;
+    assert(settings_write(globalSettings) && bytes(backup) == changed);
+    assert(unlink(current) == 0 && unlink(backup) == 0);
+    settings_load();
+    puts("PASS late primary, unavailable at boot, external edits and replacement during temp sync");
+}
+
+static void restoredPowerLimits()
+{
+    settings_default();
+    globalSettings.warnMv = 3900;
+    globalSettings.shutdownMv = 3800;
+    assert(settings_write(globalSettings));
+    settings_load();
+    assert(settings_source() == SettingsSource::Loaded && globalSettings.shutdownMv == 3800);
+    assert(profile_start(false) && profile_finish());
+    const auto original = bytes(current);
+    assert(bytes(profileName) == original);
+
+    // Both backups now predate an explicit opt-out. None of the fallback
+    // paths may silently restore the old cutoff, even if the primary is newer.
+    globalSettings.warnMv = globalSettings.shutdownMv = 0;
+    assert(settings_write(globalSettings) && bytes(backup) == original);
+    assert(unlink(current) == 0);
+    const auto check = [](SettingsSource expected) {
+        settings_load();
+        assert(settings_source() == expected);
+        assert(globalSettings.warnMv == 3900 && !globalSettings.shutdownMv);
+    };
+    check(SettingsSource::Recovered);
+    put(current, "broken");
+    check(SettingsSource::Recovered);
+    auto newer = original;
+    newer[60] = 77;
+    put(current, newer);
+    check(SettingsSource::Unsupported);
+    assert(unlink(current) == 0 && symlink(backup, current) == 0);
+    check(SettingsSource::Unavailable);
+    assert(unlink(current) == 0 && bytes(backup) == original);
+
+    globalSettings.warnMv = 4200;
+    globalSettings.shutdownMv = 4100;
+    assert(profile_start(true) && profile_finish());
+    assert(globalSettings.warnMv == 3900 && !globalSettings.shutdownMv);
+    assert(bytes(profileName) == original && settings_write(globalSettings));
+    check(SettingsSource::Loaded);
+    assert(unlink(current) == 0 && unlink(backup) == 0 && unlink(profileName) == 0);
+    puts("PASS primary preserves opt-in, both recovery paths restore warning only");
 }
 
 int main()
@@ -68,6 +168,15 @@ int main()
     assert(settings_source() == SettingsSource::Legacy && globalSettings.brightness == 222);
     assert(globalSettings.highLimitC == 70 && globalSettings.lowLimitC == 0);
     assert(settings_write(globalSettings) && bytes(current) == published);
+    auto oldAdvanced = legacy;
+    const uint32_t v2[] = {0x5354494c, 2, 52, 3, 45, 42, 2, 65, 50, 70, 1, 0, 1, 60, 0, 1, 0x915880e2};
+    oldAdvanced.append(reinterpret_cast<const char *>(v2), sizeof(v2));
+    put(current, oldAdvanced);
+    settings_load();
+    assert(settings_source() == SettingsSource::Legacy && globalSettings.noiseSpatial == 45);
+    assert(globalSettings.recordTemperature && !globalSettings.dimSeconds && !globalSettings.shutdownMv);
+    put(current, published);
+    settings_load();
     auto extended = globalSettings;
     extended.noiseMode = 3;
     extended.noiseTemporal = 88;
@@ -155,6 +264,43 @@ int main()
     settings_load();
     assert(settings_source() == SettingsSource::Unavailable && !settings_write(globalSettings));
     assert(unlink(current) == 0 && unlink(backup) == 0);
+    settings_default();
+    assert(profile_poll() == ProfileState::Idle);
+    assert(profile_start(true) && !profile_finish()); // no user profile
+    assert(globalSettings.brightness == 170);
+    globalSettings.brightness = 187;
+    globalSettings.dimSeconds = 30;
+    globalSettings.offSeconds = 30;
+    assert(!settings_valid(globalSettings));
+    globalSettings.offSeconds = 60;
+    globalSettings.warnMv = 2999;
+    globalSettings.shutdownMv = 3100;
+    assert(!settings_valid(globalSettings));
+    globalSettings.shutdownMv = 1;
+    assert(!settings_valid(globalSettings));
+    globalSettings.warnMv = globalSettings.shutdownMv = 0;
+    assert(profile_start(false) && !profile_start(true));
+    globalSettings.brightness = 121;
+    assert(profile_finish() && globalSettings.brightness == 121);
+    const auto user = bytes(profileName);
+    settings_default();
+    assert(profile_start(true));
+    ProfileState result;
+    do { usleep(500); result = profile_poll(); } while (result == ProfileState::Loading);
+    assert(result == ProfileState::Loaded && profile_poll() == ProfileState::Idle);
+    assert(globalSettings.brightness == 187 && globalSettings.offSeconds == 60);
+    assert(bytes(profileName) == user && access(current, F_OK) != 0);
+    put(profileName, "external");
+    assert(profile_start(false) && !profile_finish() && bytes(profileName) == "external");
+    assert(profile_start(true) && !profile_finish() && globalSettings.brightness == 187);
+    put(profileName, newer);
+    assert(profile_start(true) && !profile_finish() && bytes(profileName) == newer);
+    assert(unlink(profileName) == 0 && symlink("other", profileName) == 0);
+    assert(profile_start(false) && !profile_finish() && access("other", F_OK) != 0);
+    assert(unlink(profileName) == 0);
+    puts("PASS opt-in energy defaults, protected manual profile and asynchronous restore");
+    latePrimary();
+    restoredPowerLimits();
     put(current, "broken");
     settings_load();
     assert(settings_source() == SettingsSource::Damaged && globalSettings.brightness == 170);

@@ -4,6 +4,7 @@
 #define LV_CONF_INCLUDE_SIMPLE
 #endif
 #include "../src/myHAL.cpp"
+#include "../src/ui/poweroff.cpp"
 #include "thermalPanel.h"
 #undef GALLERY_PATH
 #define GALLERY_PATH "."
@@ -15,7 +16,36 @@
 
 static uint32_t ticks = 1;
 extern "C" uint32_t custom_tick_get() { return ticks; }
-static unsigned photos, resets, calibrations, saves, peakResets;
+static unsigned photos, resets, calibrations, saves, peakResets, diagnosticsRequests;
+static bool monitorBattery;
+static PowerState screenState;
+static PowerBattery testBattery;
+static ProfileState pendingProfile = ProfileState::Idle;
+uint64_t monotonicMs() { return ticks; }
+PowerBattery PowerManager_monitorBattery(bool enable)
+{
+    monitorBattery = enable;
+    return enable ? testBattery : PowerBattery{};
+}
+void Backlight_apply(ScreenMode mode) { screenState.screen = mode; }
+void battery_power_status(const PowerState &s)
+{
+    assert(s.screen == screenState.screen);
+    screenState = s;
+}
+bool profile_start(bool load)
+{
+    pendingProfile = load ? ProfileState::Loading : ProfileState::Saving;
+    return true;
+}
+ProfileState profile_poll()
+{
+    const auto value = pendingProfile;
+    if (value != ProfileState::Loading && value != ProfileState::Saving)
+        pendingProfile = ProfileState::Idle;
+    return value;
+}
+void camera_export_diagnostics() { ++diagnosticsRequests; }
 settingsStorage_t globalSettings{};
 CameraWorker cameraWorker;
 void CameraWorker::requestSettingsSave(const settingsStorage_t &) { ++saves; }
@@ -26,8 +56,12 @@ void camera_ui_update() {}
 void camera_reset_peak() { ++peakResets; }
 void camera_record_toggle_dump_stream() { assert(false); }
 bool camera_media_busy() { return false; }
-void camera_notice(const char *) { assert(false); }
-void refresh_poweroff_key() {}
+void camera_save_error(const char *) { assert(false); }
+void camera_notice(const char *message)
+{
+    assert(!strcmp(message, "READING PROFILE") || !strcmp(message, "SETTINGS RESTORED") ||
+           !strcmp(message, "SAVING PROFILE") || !strcmp(message, "PROFILE SAVED"));
+}
 void battery_card_check() {}
 void ui_crosshairs_updateVisibility() {}
 void widget_graph_updateSettings() {}
@@ -52,9 +86,16 @@ static void advance(uint32_t ms = 25)
     lv_obj_update_layout(lv_layer_sys());
 }
 
+static void tap(int index)
+{
+    const int code = index == 3 ? KEY_ENTER : KEY_F1 + index;
+    publishKey(code, 1);
+    publishKey(code, 0);
+}
+
 static void key(int index)
 {
-    events[index] = true;
+    tap(index);
     pollControls(nullptr);
 }
 
@@ -67,14 +108,13 @@ static void rotate(int steps)
 
 static void holdEncoder()
 {
-    events[3] = true;
-    encoder_pressed = true;
+    publishKey(KEY_ENTER, 1);
     advance();
 }
 
 static void releaseEncoder()
 {
-    encoder_pressed = false;
+    publishKey(KEY_ENTER, 0);
     advance();
     pollControls(nullptr);
 }
@@ -137,7 +177,7 @@ static void checkMenus()
     assert(!strcmp(lv_label_get_text(lv_obj_get_child(reset, 0)), "再按1次后恢复"));
     holdEncoder();
     pollControls(nullptr);
-    events[1] = true; // Cancel the final reset before LVGL processes release.
+    tap(1); // Cancel the final reset before LVGL processes release.
     releaseEncoder();
     checkGroup(MODE_MAINPAGE, 0);
     advance(250);
@@ -231,13 +271,13 @@ static void checkReview()
     enter();
     rotate(-3);
     checkPanel(67, 48);
-    events[1] = true;
+    tap(1);
     enter(); // F2 and Enter in a single HAL tick must undo the uncommitted edit.
     checkPanel(70, 48);
     enter();
     rotate(-8);
     checkPanel(62, 48);
-    events[2] = true;
+    tap(2);
     key(1); // Simultaneous F2 and F3 also favor Undo.
     checkPanel(70, 48);
 
@@ -294,7 +334,7 @@ static void checkDeleteCancellation()
         holdEncoder();
         pollControls(nullptr);
         if (released)
-            encoder_pressed = false;
+            publishKey(KEY_ENTER, 0);
         key(1);
         waitCard(2);
         key(2);
@@ -314,7 +354,7 @@ static void checkDeleteCancellation()
         holdEncoder();
         pollControls(nullptr);
         if (cancel)
-            events[cancel] = true;
+            tap(cancel);
         else
             encoder_new_move = 8;
         releaseEncoder();
@@ -347,6 +387,15 @@ static void checkGallery()
     waitCard(2);
     assert(access("CAP00002.raw", F_OK) == 0 && review.baseline());
     key(2);
+    globalSettings.offSeconds = 15;
+    pollControls(nullptr);
+    ticks += 16000;
+    pollControls(nullptr);
+    assert(HAL::screenBlank());
+    enter();
+    assert(!HAL::screenBlank() && current_state != GALLERY_STATE_DELETING);
+    assert(deleteButton && access("CAP00002.jpeg", F_OK) == 0);
+    globalSettings.offSeconds = 0;
     enter();
     assert(deleteButton && access("CAP00002.jpeg", F_OK) == 0);
     enter(false);
@@ -408,11 +457,272 @@ static void checkTools()
     key(2);
     releaseEncoder();
     assert(device::coversPreview());
-    events[1] = events[2] = events[3] = true;
+    tap(1);
+    tap(2);
+    tap(3);
     pollControls(nullptr);
     checkGroup(MODE_MAINPAGE, 0);
     assert(taken == photos && saves == written + 1);
     puts("PASS F3 tools entry, live adjustment, commit, reset, undo and held Enter isolation");
+}
+
+static void pollSteps(int count)
+{
+    while (count-- > 0)
+    {
+        advance();
+        pollControls(nullptr);
+    }
+}
+
+static void wakeWithF1()
+{
+    publishKey(KEY_F1, 1);
+    pollControls(nullptr);
+    assert(screenState.screen == ScreenMode::Normal && !screenState.countdown);
+    for (int i = 0; i < 160; ++i)
+    {
+        if (i == 50)
+            publishKey(KEY_F1, 2);
+        pollSteps(1);
+        assert(!HAL::key_pressed[0] && !blackOverlay && !global_poweroff_request);
+    }
+    publishKey(KEY_F1, 0);
+    pollSteps(1);
+    assert(!swallowing);
+}
+
+static void checkPower()
+{
+    const auto taken = photos;
+    const auto written = saves;
+    for (int concurrent : {2, 3})
+    {
+        tap(concurrent);
+        key(1);
+        checkGroup(MODE_MAINMENU, 3);
+        assert(photos == taken);
+        key(1);
+        checkGroup(MODE_MAINPAGE, 0);
+    }
+    tap(0);
+    tap(2);
+    tap(3);
+    pollControls(nullptr);
+    assert(photos == taken && !blackOverlay);
+    globalSettings.dimSeconds = 15;
+    globalSettings.offSeconds = 30;
+    pollControls(nullptr);
+    ticks += 15000;
+    pollControls(nullptr);
+    assert(screenState.screen == ScreenMode::Dim && !monitorBattery);
+    key(2); // Must never reach the recording callback.
+    assert(screenState.screen == ScreenMode::Normal);
+    ticks += 15000;
+    pollControls(nullptr);
+    assert(screenState.screen == ScreenMode::Dim);
+    wakeWithF1();
+    ticks += 31000;
+    pollControls(nullptr);
+    assert(HAL::screenBlank());
+    wakeWithF1();
+    ticks += 31000;
+    pollControls(nullptr);
+    enter();
+    assert(!HAL::screenBlank() && taken == photos);
+    openMenu();
+    key(2);
+    rotate(-1);
+    enter();
+    rotate(2);
+    enter();
+    assert(diagnosticsRequests == 1);
+    rotate(1);
+    enter();
+    enter();
+    assert(pendingProfile == ProfileState::Saving);
+    pendingProfile = ProfileState::Saved;
+    pollControls(nullptr);
+    rotate(1);
+    enter();
+    enter();
+    assert(pendingProfile == ProfileState::Loading);
+    key(2);
+    checkGroup(MODE_DEVICE_TOOLS, 0);
+    pendingProfile = ProfileState::Loaded;
+    pollControls(nullptr);
+    assert(saves == written + 1);
+    key(2);
+    checkGroup(MODE_MAINPAGE, 0);
+    globalSettings.warnMv = 3200;
+    globalSettings.shutdownMv = 3000;
+    for (unsigned i = 1; i <= 3; ++i)
+    {
+        ticks += 500;
+        testBattery = {i, 2900, false, ticks};
+        pollControls(nullptr);
+    }
+    assert(monitorBattery && HAL::lowBattery() && screenState.countdown == 15 && !global_poweroff_request);
+    rotate(1);
+    assert(!screenState.countdown && screenState.warning && !global_poweroff_request);
+    for (unsigned i = 4; i <= 9; ++i)
+    {
+        ticks += 500;
+        testBattery = {i, static_cast<int16_t>(i < 7 ? 3300 : 2900), false, ticks};
+        pollControls(nullptr);
+    }
+    assert(screenState.countdown == 15);
+    wakeWithF1();
+    globalSettings.warnMv = globalSettings.shutdownMv = 0;
+    pollControls(nullptr);
+    assert(!monitorBattery && !HAL::lowBattery());
+    puts("PASS wake consumes the entire key gesture, settings transfer, diagnostics and low-power cancellation");
+}
+
+static void checkInputLoss()
+{
+    const auto taken = photos;
+    // Script read() results. Interrupt a real press, then lose the device
+    // just before shutdown. No queued key may outlive the failing reader.
+    for (int result : {-1, 0, 1})
+    {
+        int calls = 0;
+        readKeys([&](input_event &ev) -> ssize_t {
+            switch (++calls)
+            {
+            case 1:
+                ev = {};
+                ev.type = EV_KEY;
+                ev.code = KEY_F1;
+                ev.value = 1;
+                return sizeof(ev);
+            case 2:
+                pollControls(nullptr);
+                assert(blackOverlay && poweroff_started);
+                errno = EINTR;
+                return -1;
+            default:
+                assert(calls == 3);
+                pollSteps(159);
+                assert(poweroff_started && !global_poweroff_request);
+                tap(1);
+                tap(2);
+                tap(3);
+                errno = EIO;
+                return result;
+            }
+        });
+        assert(calls == 3);
+        pollSteps(40);
+        assert(!global_poweroff_request && !blackOverlay && !HAL::key_pressed[0]);
+        checkGroup(MODE_MAINPAGE, 0);
+        assert(photos == taken);
+    }
+
+    // A loss of synchronization invalidates levels until a fresh press.
+    int count = 0;
+    readKeys([&](input_event &ev) -> ssize_t {
+        ev = {};
+        ev.type = EV_KEY;
+        ev.code = KEY_F1;
+        ev.value = 1;
+        switch (count++)
+        {
+        case 0: break;
+        case 1:
+            pollSteps(3);
+            assert(poweroff_started);
+            ev.type = EV_SYN;
+            ev.code = SYN_DROPPED;
+            break;
+        case 2: pollSteps(2); break; // This press precedes the synchronization point.
+        case 3:
+            ev.type = EV_SYN;
+            ev.code = SYN_REPORT;
+            break;
+        case 4: ev.value = 2; break;
+        case 5:
+            pollSteps(160);
+            assert(!blackOverlay && !global_poweroff_request);
+            break;
+        default:
+            pollSteps(1);
+            assert(poweroff_started);
+            return 0;
+        }
+        return sizeof(ev);
+    });
+    pollSteps(2);
+
+    // A disconnected encoder button must not click a focused widget on
+    // release, whichever LVGL timer happens to process the fault first.
+    openMenu();
+    advance(600);
+    for (bool pollFirst : {false, true})
+    {
+        holdEncoder();
+        readKeys([](input_event &) { return 0; });
+        if (pollFirst)
+            pollControls(nullptr);
+        pollSteps(2);
+        checkGroup(MODE_MAINMENU, 3);
+    }
+    key(1);
+    checkGroup(MODE_MAINPAGE, 0);
+    assert(photos == taken);
+    puts("PASS EINTR retry, EOF/error/short read and dropped events cancel stale key gestures");
+}
+
+static void checkPoweroff()
+{
+    const auto taken = photos;
+    const auto objects = lv_obj_get_child_cnt(lv_layer_sys());
+    for (int attempt = 0; attempt < 20; ++attempt)
+    {
+        publishKey(KEY_F1, 1);
+        pollSteps(3);
+        assert(blackOverlay && mycardPower.obj && lbl_power_off_prompt);
+        publishKey(KEY_F1, 0);
+        pollSteps(32);
+        assert(!blackOverlay && !mycardPower.obj && !lbl_power_off_prompt);
+        assert(lv_obj_get_child_cnt(lv_layer_sys()) == objects);
+    }
+    for (bool sampledRelease : {true, false})
+    {
+        publishKey(KEY_F1, 1);
+        pollControls(nullptr);
+        pollSteps(159);
+        advance(24);
+        pollControls(nullptr);
+        assert(!global_poweroff_request && blackOverlay);
+        assert(lv_obj_get_style_opa(blackOverlay, 0) == 254);
+        publishKey(KEY_F1, 0);
+        if (sampledRelease)
+            pollSteps(1); // Last possible release before the shutdown tick.
+        publishKey(KEY_F1, 1);
+        pollSteps(1);
+        assert(!global_poweroff_request && lv_obj_get_style_opa(blackOverlay, 0) == 0);
+        pollSteps(12);
+        publishKey(KEY_F1, 0);
+        pollSteps(40);
+        assert(!global_poweroff_request && !blackOverlay && photos == taken);
+    }
+
+    publishKey(KEY_F1, 1);
+    pollControls(nullptr);
+    assert(!strcmp(lv_label_get_text(lbl_power_off_prompt), "长按 4 秒后关机"));
+    advance(1234);
+    pollControls(nullptr);
+    assert(!strcmp(lv_label_get_text(lbl_power_off_prompt), "长按 3 秒后关机"));
+    publishKey(KEY_F1, 2); // Kernel auto-repeat must not restart a genuine hold.
+    advance(2765);
+    pollControls(nullptr);
+    assert(!strcmp(lv_label_get_text(lbl_power_off_prompt), "长按 1 秒后关机"));
+    assert(!global_poweroff_request);
+    advance(1);
+    pollControls(nullptr);
+    assert(global_poweroff_request && !strcmp(lv_label_get_text(lbl_power_off_prompt), "正在关机"));
+    puts("PASS 20 clean cancellations, distinct presses and a 4-second continuous F1 hold");
 }
 
 int main()
@@ -443,10 +753,13 @@ int main()
     checkMenus();
     checkGallery();
     checkTools();
+    checkPower();
+    checkInputLoss();
     advance(1200);
     pollControls(nullptr);
     advance(1200);
     checkGroup(MODE_MAINPAGE, 0);
+    checkPoweroff();
     lv_group_del(group);
     lv_indev_delete(encoderInput);
     lv_disp_remove(screen);

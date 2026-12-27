@@ -5,6 +5,8 @@ namespace HAL
     extern bool key_pressed[3];
     extern bool key_press_event[4];          //  包括Enter
     void releaseMenuFocus();
+    bool screenBlank();
+    bool lowBattery();
     bool init();
     void lv_loop();
 } // namespace HAL

@@ -1,4 +1,5 @@
 #include "utils/filenameAllocator.h"
+#include "mediaStage.h"
 #include <atomic>
 #include <bitset>
 #include <cerrno>
@@ -17,7 +18,7 @@
 namespace
 {
 constexpr int capacity = 100000;
-// Remove the cover last. If deleting a companion fails, the user can still see the capture.
+// Move the cover last so an incomplete staging operation can be recovered.
 const char *const extensions[] = {".raw", RecordingTimelineSuffix, ".mjpeg", ".jpeg"};
 static_assert(sizeof(extensions) / sizeof(extensions[0]) == GalleryCapture::Count, "Missing capture extension");
 
@@ -109,11 +110,16 @@ std::string captureName(int id)
 }
 
 // A normal read can change atime. Size, mtime and ctime also catch in-place edits.
-bool sameFile(const struct stat &a, const struct stat &b)
+bool sameAfterMove(const struct stat &a, const struct stat &b)
 {
     return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode &&
            a.st_size == b.st_size && a.st_nlink == b.st_nlink &&
-           a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
+           a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+}
+
+bool sameFile(const struct stat &a, const struct stat &b)
+{
+    return sameAfterMove(a, b) &&
            a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
 }
 
@@ -272,40 +278,181 @@ bool indexed(const GalleryCapture &shown)
            shown.directoryDevice == active.device && shown.directoryInode == active.inode;
 }
 
-bool eraseFiles(const char *directory, const GalleryCapture &shown)
+// Only unlink inside a new, private directory. Keep each displayed inode
+// pinned through the move so a late replacement cannot pass as the original.
+struct Removal : MediaStage
+{
+    struct Part
+    {
+        char name[16]{};
+        int pinned = -1;
+        struct stat staged{};
+        bool moved = false, removed = false;
+    };
+    Part parts[GalleryCapture::Count];
+
+    bool prepare(const GalleryCapture &shown)
+    {
+        GalleryCapture current;
+        if (!inspectCapture(album, shown.id, current) || !current.sameGroup(shown) ||
+            (current.files[GalleryCapture::Timeline].st_mode && !current.hasVideo()))
+            return false;
+        for (int i = 0; i < GalleryCapture::Count; ++i)
+        {
+            auto &p = parts[i];
+            partName(p.name, shown.id, i);
+            const auto &file = current.files[i];
+            if (!file.st_mode)
+                continue;
+            if (file.st_nlink != 1 || file.st_dev != current.directoryDevice ||
+                (p.pinned = openPart(album, shown, i)) < 0)
+                return false;
+        }
+
+        return beginStage(shown.id);
+    }
+
+    bool moveGroup(const GalleryCapture &shown)
+    {
+        for (int i = 0; i < GalleryCapture::Count; ++i)
+        {
+            auto &p = parts[i];
+            if (p.pinned < 0)
+                continue;
+            struct stat info;
+            if (fstatat(album, p.name, &info, AT_SYMLINK_NOFOLLOW) != 0 || !sameFile(info, shown.files[i]))
+                return false;
+            if (!take(p.name))
+                return false;
+            p.moved = true;
+            // A rename can update ctime. Check the moved entry against both
+            // the pinned descriptor and the pre-rename measurement.
+            if (fstat(p.pinned, &p.staged) != 0 || !sameAfterMove(p.staged, shown.files[i]) ||
+                fstatat(stage, p.name, &info, AT_SYMLINK_NOFOLLOW) != 0 || !sameFile(info, p.staged))
+                return false;
+        }
+        return syncDirectory(stage) && syncDirectory(album);
+    }
+
+    bool publicNamesFree() const
+    {
+        for (const auto &p : parts)
+            if (!absent(album, p.name))
+                return false;
+        return true;
+    }
+
+    bool verifyGroup() const
+    {
+        if (!stageAttached() || !publicNamesFree())
+            return false;
+        for (const auto &p : parts)
+        {
+            struct stat info;
+            if (p.moved && !p.removed &&
+                (fstatat(stage, p.name, &info, AT_SYMLINK_NOFOLLOW) != 0 || !sameFile(info, p.staged)))
+                return false;
+        }
+        return true;
+    }
+
+    bool commit()
+    {
+        // Delete the potentially large video last. A failed later unlink can
+        // still recover smaller companions from their open file descriptors.
+        for (auto i : {GalleryCapture::Raw, GalleryCapture::Timeline,
+                       GalleryCapture::Cover, GalleryCapture::Video})
+        {
+            auto &p = parts[i];
+            if (!p.moved)
+                continue;
+            if (!verifyGroup() || unlinkat(stage, p.name, 0) != 0)
+                return false;
+            p.removed = true;
+        }
+        return true;
+    }
+
+    // Failure path only. Recreate a previously unlinked sibling in private,
+    // with bounded memory, before trying to publish it back to the album.
+    bool recover(const Part &p) const
+    {
+        const int fd = openat(stage, p.name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                              p.staged.st_mode & 0777);
+        if (fd < 0)
+            return false;
+        char buffer[4096];
+        off_t offset = 0;
+        while (offset < p.staged.st_size)
+        {
+            const auto n = pread(p.pinned, buffer, sizeof(buffer), offset);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0 || n > p.staged.st_size - offset)
+                break;
+            ssize_t written = 0;
+            while (written < n)
+            {
+                const auto part = write(fd, buffer + written, n - written);
+                if (part < 0 && errno == EINTR)
+                    continue;
+                if (part <= 0)
+                    break;
+                written += part;
+            }
+            if (written != n || !mediaBytesMatch(fd, offset, buffer, n))
+                break;
+            offset += n;
+        }
+        StorageError error;
+        const bool ok = offset == p.staged.st_size && syncStorage(fd, error);
+        return close(fd) == 0 && ok;
+    }
+
+    void restore() const
+    {
+        // If another capture has already claimed a moved name, keep the
+        // staged group together. Never attach stale RAW to a replacement JPEG.
+        bool complete = true;
+        for (const auto &p : parts)
+            if (p.moved && ((p.removed && !recover(p)) || !absent(album, p.name)))
+                complete = false;
+        if (!complete)
+            return;
+        // Publish the cover first. A replacement JPEG must not acquire the
+        // previous capture's RAW, log or video if it wins the restore race.
+        for (int i = GalleryCapture::Count - 1; i >= 0; --i)
+            if (parts[i].moved && !putBack(parts[i].name))
+                break;
+    }
+
+    bool finish()
+    {
+        bool ok = true;
+        for (auto &p : parts)
+            if (p.pinned >= 0 && close(p.pinned) != 0)
+                ok = false;
+        const bool done = finishStage() && publicNamesFree();
+        return close(album) == 0 && done && ok;
+    }
+};
+
+bool albumCurrent(const char *directory, const GalleryCapture &shown)
 {
     const int fd = openVerifiedDirectory(directory, shown.directoryDevice, shown.directoryInode);
-    if (fd < 0)
+    return fd >= 0 && close(fd) == 0;
+}
+
+bool eraseFiles(const char *directory, const GalleryCapture &shown)
+{
+    Removal job;
+    job.album = openVerifiedDirectory(directory, shown.directoryDevice, shown.directoryInode);
+    if (job.album < 0)
         return false;
-    // Preflight the entire displayed group before unlinking anything. A new,
-    // removed or replaced companion invalidates the confirmation.
-    GalleryCapture current;
-    bool ok = inspectCapture(fd, shown.id, current) && current.sameGroup(shown);
-    if (current.files[GalleryCapture::Timeline].st_mode && !current.hasVideo())
-        ok = false; // A lone temperature log does not belong to a still photo.
-    for (const auto &file : current.files)
-        if (file.st_mode && (file.st_nlink != 1 || file.st_dev != current.directoryDevice))
-            ok = false;
-    for (int i = 0; ok && i < GalleryCapture::Count; ++i)
-    {
-        if (!current.files[i].st_mode)
-            continue;
-        char name[16];
-        partName(name, shown.id, i);
-        struct stat info;
-        ok = fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
-             sameFile(info, shown.files[i]) && unlinkat(fd, name, 0) == 0;
-    }
-    StorageError error;
-    if (ok)
-        ok = syncStorage(fd, error, true);
-    if (close(fd) != 0 || !ok)
-        return false;
-    // Never apply a successful delete to the index of a newly mounted card.
-    const int verified = openVerifiedDirectory(directory, shown.directoryDevice, shown.directoryInode);
-    if (verified < 0)
-        return false;
-    return close(verified) == 0;
+    bool ok = job.prepare(shown) && job.moveGroup(shown) && albumCurrent(directory, shown) && job.commit();
+    if (!ok && job.stage >= 0)
+        job.restore();
+    return job.finish() && ok && albumCurrent(directory, shown);
 }
 
 void removeFromIndex(int id)

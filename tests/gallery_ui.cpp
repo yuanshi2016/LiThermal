@@ -21,6 +21,7 @@
 // Arm a single storage operation from the UI thread. Keep the worker inside the
 // call while real LVGL timers, rotations, Back and another album visit run.
 static std::atomic<bool> pauseOpen{false}, pauseDelete{false}, blocked{false}, failDelete{false};
+static std::atomic<bool> pauseCoverMove{false};
 static const auto uiThread = std::this_thread::get_id();
 
 static void blockWorker()
@@ -49,7 +50,10 @@ extern "C" int openat(int dir, const char *path, int flags, ...)
 extern "C" int unlinkat(int dir, const char *name, int flags) noexcept(noexcept(::unlinkat(dir, name, flags)))
 {
     if (pauseDelete.exchange(false))
+    {
+        assert(!flags);
         blockWorker();
+    }
     if (failDelete.exchange(false))
     {
         errno = EROFS;
@@ -58,6 +62,12 @@ extern "C" int unlinkat(int dir, const char *name, int flags) noexcept(noexcept(
     return static_cast<int>(syscall(SYS_unlinkat, dir, name, flags));
 }
 
+extern "C" int renameat2(int from, const char *name, int to, const char *dest, unsigned flags) noexcept
+{
+    if (!strcmp(name, "CAP00057.jpeg") && pauseCoverMove.exchange(false))
+        blockWorker();
+    return static_cast<int>(syscall(SYS_renameat2, from, name, to, dest, flags));
+}
 
 bool global_poweroff_request = false;
 bool HAL::key_press_event[4]{};
@@ -66,6 +76,7 @@ int last_encoder_direction;
 current_mode_t current_mode = MODE_MAINPAGE;
 static std::string notice;
 void camera_notice(const char *text) { notice = text; }
+void camera_save_error(const char *text) { notice = text; }
 static bool writerBusy;
 bool camera_media_busy() { return writerBusy; }
 
@@ -370,6 +381,50 @@ static void slowStorage()
     confirmDelete();
     assert(current_mode == MODE_MAINPAGE);
     puts("PASS pending delete blocks duplicate input, survives Back and reentry, read-only failure rescans");
+}
+
+static void concurrentReplacement()
+{
+    save("CAP00057.jpeg", jpeg(88));
+    save("CAP00057.raw", "original");
+    openGallery();
+    startDelete();
+    pauseCoverMove = true;
+    notice.clear();
+    lv_event_send(deleteButton, LV_EVENT_CLICKED, nullptr);
+    waitFor([] { return blocked.load(); });
+    // The RAW has already moved. Replace the JPEG after its last public
+    // identity check and immediately before the kernel moves it.
+    assert(access("CAP00057.raw", F_OK) != 0 && access("CAP00057.jpeg", F_OK) == 0);
+    save("incoming", jpeg(208));
+    assert(rename("incoming", "CAP00057.jpeg") == 0);
+    blocked = false;
+    waitFor([] { return current_state == GALLERY_STATE_LIST && !galleryIndexBusy(); });
+    ready();
+    std::string contents;
+    assert(std::ifstream("CAP00057.raw") >> contents && contents == "original");
+    assert(notice == "DELETE ERROR" && selected() == 57 && std::abs(thumbColor() - 208) < 5);
+    back();
+    assert(unlink("CAP00057.raw") == 0);
+
+    // A new JPEG arriving while unlinkat is paused must survive. The
+    // worker now unlinks only its staged inode, then refreshes the index.
+    openGallery();
+    startDelete();
+    pauseDelete = true;
+    notice.clear();
+    lv_event_send(deleteButton, LV_EVENT_CLICKED, nullptr);
+    waitFor([] { return blocked.load(); });
+    assert(access("CAP00057.jpeg", F_OK) != 0 && !allocateCaptureTarget());
+    save("CAP00057.jpeg", jpeg(160));
+    blocked = false;
+    waitFor([] { return current_state == GALLERY_STATE_LIST && !galleryIndexBusy(); });
+    ready();
+    assert(notice == "DELETE ERROR" && totalImages == 1 && selected() == 57);
+    assert(std::abs(thumbColor() - 160) < 5);
+    confirmDelete();
+    assert(current_mode == MODE_MAINPAGE);
+    puts("PASS concurrent replacement at final move and public JPEG re-created immediately before unlink");
 }
 
 static void waitMs(uint32_t delay)
@@ -738,6 +793,7 @@ int main()
     bootAndPlayback();
     navigationAndDeletion();
     slowStorage();
+    concurrentReplacement();
     reversalAndReplacement();
     videoReplacement();
     timedVideo();

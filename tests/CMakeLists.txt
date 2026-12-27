@@ -23,6 +23,10 @@ add_thermal_test(p0 60 p0.cpp ${video_sources} ${temperature_sources}
 target_link_libraries(p0_tests PRIVATE ${ffmpeg_libs})
 add_thermal_test(recording 40 recording.cpp ../src/utils/mediaFile.cpp ${video_sources} ${temperature_sources})
 target_link_libraries(recording_tests PRIVATE ${ffmpeg_libs})
+add_thermal_test(recording_loop 60 recording_loop.cpp
+    ../src/videoCodec.cpp ../src/videoRecorder.cpp ../src/recordingFile.cpp
+    ../src/utils/recordingTimeline.cpp ../src/utils/mediaFile.cpp ${temperature_sources})
+target_link_libraries(recording_loop_tests PRIVATE ${ffmpeg_libs})
 add_thermal_test(preview_tone 40 preview_tone.cpp ../src/utils/mediaFile.cpp ${video_sources} ${temperature_sources})
 target_link_libraries(preview_tone_tests PRIVATE ${ffmpeg_libs})
 add_thermal_test(chroma 25 chroma.cpp ../src/videoCodec.cpp)
@@ -35,6 +39,12 @@ add_thermal_test(camera 25 cameraWorker.cpp ../src/cameraWorker.cpp ${temperatur
 add_thermal_test(gallery 90 gallery.cpp ../src/utils/filenameAllocator.cpp ../src/utils/mediaFile.cpp)
 add_thermal_test(storage 30 storage.cpp ../src/utils/filenameAllocator.cpp ../src/utils/mediaFile.cpp)
 add_thermal_test(battery 25 ui_battery.cpp)
+add_thermal_test(diagnostic_log 30 diagnostic_log.cpp ../src/diagnosticLog.cpp ../src/utils/mediaFile.cpp)
+target_compile_definitions(diagnostic_log_tests PRIVATE LITHERMAL_DIAGNOSTIC_DIRECTORY="UDISK")
+# Limit read-back fault injection to these tests. Keep libc close() in the
+# call path so sanitizers see descriptor lifetimes on concurrent writers.
+set_property(TARGET storage_tests diagnostic_log_tests APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--wrap=close")
+add_thermal_test(power_policy 10 power_policy.cpp ../src/powerPolicy.cpp)
 add_thermal_test(settings 20 settings.cpp ../src/settingsStorage.cpp)
 target_compile_definitions(settings_tests PRIVATE SETTINGS_PATH="settings.dat")
 add_thermal_test(display_driver 10 display_driver.c)
@@ -65,17 +75,21 @@ if(LITHERMAL_UI_TESTS)
         ../src/thermalMap.cpp ../src/customtick.c)
     add_ui_test(gallery_ui gallery_ui.cpp ${gallery_sources} ../src/customtick.c)
     set(tools_sources ../src/ui/menu/deviceTools.cpp ../src/fonts/ui_font_tools16.c)
+    add_ui_test(power_display power_display.cpp ../src/powerPolicy.cpp
+        ../src/ui/batteryCard.cpp ../src/imgs/bolt.c)
+    target_include_directories(power_display_tests PRIVATE ../linux_include)
     add_ui_test(device_tools device_tools.cpp ${tools_sources} ../src/customtick.c)
-    add_ui_test(menu_focus menu_focus.cpp ${tools_sources}
+    add_ui_test(menu_focus menu_focus.cpp ../src/powerPolicy.cpp ${tools_sources}
         ../src/ui/button_2.cpp ../src/ui/menu/basic.cpp ../src/ui/menu/system.cpp
         ${gallery_sources} ../src/fonts/ui_font_chinese16.c ../src/fonts/ui_font_fontawesome24.c)
     add_ui_test(overlays ui_overlays.cpp ../src/boot_wait.cpp ../src/cameraConfig.cpp
         ../src/ui/crosshairs.cpp ../src/ui/batteryCard.cpp ../src/imgs/bootlogo_full.c
         ../src/imgs/bolt.c ../src/fonts/crosshairs.c)
-    add_ui_test(preview preview_ui.cpp ${tools_sources} ${video_sources} ${temperature_sources}
+    add_ui_test(preview preview_ui.cpp ../src/diagnosticLog.cpp ${tools_sources} ${video_sources} ${temperature_sources}
         ../src/cameraWorker.cpp ../src/cameraConfig.cpp ../src/utils/mediaFile.cpp
         ../src/thermalMonitor.cpp ../src/ui/camera.cpp ../src/ui/graph.cpp ../src/ui/crosshairs.cpp
         ../src/fonts/crosshairs.c ../src/customtick.c)
+    target_compile_definitions(preview_tests PRIVATE LV_CONF_INCLUDE_SIMPLE LITHERMAL_DIAGNOSTIC_DIRECTORY=".")
 endif()
 
 # These checks use an emulated ADB listing and private synthetic files only.

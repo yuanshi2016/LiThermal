@@ -4,11 +4,127 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
+#include <cstring>
+#include <dirent.h>
+#include <sys/syscall.h>
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+
+// Inject failures only for synchronous deletion tests. The normal paths use
+// the real Linux syscalls, including exclusive rename of a staged entry.
+enum class Fault
+{
+    None, Full, LastMove, Sync, LastErase, Conflict, Legacy, LegacyFail, LegacyFat,
+    FinalSync, FinalCollision, VideoErase, LegacyConflict
+};
+static Fault fault;
+static unsigned syncs;
+static bool restoring, stageRemoved;
+static constexpr char cover[] = "CAP00012.jpeg";
+
+static void replaceCover(int directory)
+{
+    const int other = openat(directory, cover, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(other >= 0 && write(other, "new", 3) == 3 && close(other) == 0);
+}
+
+extern "C" int mkdirat(int fd, const char *name, mode_t mode) noexcept(noexcept(::mkdirat(fd, name, mode)))
+{
+    if (fault == Fault::Full && !strncmp(name, ".lt-del-", 8))
+    {
+        errno = ENOSPC;
+        return -1;
+    }
+    return static_cast<int>(syscall(SYS_mkdirat, fd, name, mode));
+}
+
+extern "C" int renameat2(int from, const char *name, int to, const char *dest, unsigned flags) noexcept
+{
+    assert(flags == 1); // RENAME_NOREPLACE
+    if (fault == Fault::Legacy || fault == Fault::LegacyFail || fault == Fault::LegacyFat ||
+        fault == Fault::LegacyConflict)
+    {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (fault == Fault::LastMove && !strcmp(name, cover))
+    {
+        errno = ENOSPC;
+        return -1;
+    }
+    if (fault == Fault::Conflict && restoring && !strcmp(name, cover))
+    {
+        // Race the final restore after the public vacancy check.
+        replaceCover(to);
+    }
+    return static_cast<int>(syscall(SYS_renameat2, from, name, to, dest, flags));
+}
+
+extern "C" int linkat(int from, const char *name, int to, const char *dest, int flags)
+    noexcept(noexcept(::linkat(from, name, to, dest, flags)))
+{
+    if (fault == Fault::LegacyFat)
+    {
+        errno = EPERM;
+        return -1;
+    }
+    if (fault == Fault::LegacyConflict && restoring && !strcmp(name, cover))
+        replaceCover(to);
+    return static_cast<int>(syscall(SYS_linkat, from, name, to, dest, flags));
+}
+
+extern "C" int unlinkat(int fd, const char *name, int flags) noexcept(noexcept(::unlinkat(fd, name, flags)))
+{
+    if (!flags && !strcmp(name, cover) && !restoring &&
+        (fault == Fault::LastErase || fault == Fault::Conflict ||
+         fault == Fault::LegacyFail || fault == Fault::LegacyFat || fault == Fault::LegacyConflict))
+    {
+        restoring = true;
+        errno = EIO;
+        return -1;
+    }
+    if (!flags && fault == Fault::VideoErase && !strcmp(name, "CAP00012.mjpeg"))
+    {
+        // The largest part is last. Exercise restoration of all three
+        // already-unlinked companions from their open descriptors.
+        struct stat info;
+        for (const char *path : {"CAP00012.jpeg", "CAP00012.raw", "CAP00012.t.csv"})
+            assert(fstatat(fd, path, &info, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT);
+        restoring = true;
+        errno = EIO;
+        return -1;
+    }
+    const int result = static_cast<int>(syscall(SYS_unlinkat, fd, name, flags));
+    if (!result && flags == AT_REMOVEDIR &&
+        (fault == Fault::FinalSync || fault == Fault::FinalCollision))
+        stageRemoved = true;
+    return result;
+}
+
+extern "C" int fsync(int fd)
+{
+    if (fault == Fault::Sync && ++syncs == 2)
+    {
+        errno = EIO;
+        return -1;
+    }
+    if (stageRemoved)
+    {
+        stageRemoved = false;
+        if (fault == Fault::FinalSync)
+        {
+            errno = EIO;
+            return -1;
+        }
+        assert(fault == Fault::FinalCollision);
+        replaceCover(fd); // Public JPEG arrives while the last directory sync is pending.
+    }
+    return static_cast<int>(syscall(SYS_fsync, fd));
+}
 
 static std::string name(int id)
 {
@@ -36,6 +152,14 @@ static void checkOldFile(const std::string &path)
     const int fd = open(path.c_str(), O_RDONLY);
     assert(fd >= 0 && read(fd, data, sizeof(data)) == 3 && std::string(data) == "old");
     assert(close(fd) == 0);
+}
+
+static void checkReplacement()
+{
+    char value[4]{};
+    const int other = open(cover, O_RDONLY);
+    assert(other >= 0 && read(other, value, sizeof(value)) == 3 && !strcmp(value, "new"));
+    assert(close(other) == 0);
 }
 
 static GalleryCapture snapshot(int id, const char *directory = ".")
@@ -228,6 +352,132 @@ static GalleryWork completed()
     return GalleryWork::Pending;
 }
 
+static std::string recoveryFolder()
+{
+    DIR *list = opendir(".");
+    assert(list);
+    std::string result;
+    while (const auto *entry = readdir(list))
+        if (!strncmp(entry->d_name, ".lt-del-", 8))
+        {
+            assert(result.empty());
+            result = entry->d_name;
+        }
+    assert(closedir(list) == 0);
+    return result;
+}
+
+static void failedVideoDelete(const std::string &dir)
+{
+    createFile(cover);
+    createFile("CAP00012.mjpeg");
+    createFile("CAP00012.t.csv");
+    std::vector<unsigned char> data(76800);
+    for (size_t i = 0; i < data.size(); ++i)
+        data[i] = static_cast<unsigned char>(i * 31 + i / 4096);
+    const int fd = open("CAP00012.raw", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && write(fd, data.data(), data.size()) == ssize_t(data.size()) && close(fd) == 0);
+    assert(readFiles(dir.c_str()));
+    restoring = false;
+    fault = Fault::VideoErase;
+    assert(!removeCapture(12) && restoring);
+    fault = Fault::None;
+    checkOldFile(cover);
+    checkOldFile("CAP00012.mjpeg");
+    checkOldFile("CAP00012.t.csv");
+    std::vector<unsigned char> copy(data.size() + 1);
+    const int input = open("CAP00012.raw", O_RDONLY);
+    assert(input >= 0 && read(input, copy.data(), copy.size()) == ssize_t(data.size()) && close(input) == 0);
+    assert(!memcmp(copy.data(), data.data(), data.size()) && recoveryFolder().empty());
+    assert(removeCapture(12));
+    puts("PASS last video unlink failed and all unlinked companions were restored byte-for-byte");
+}
+
+static void restoreCollision(const std::string &dir, Fault action)
+{
+    const char *raw = "CAP00012.raw";
+    createFile(cover);
+    createFile(raw);
+    assert(readFiles(dir.c_str()));
+    restoring = false;
+    fault = action;
+    assert(!removeCapture(12) && restoring);
+    fault = Fault::None;
+    checkReplacement();
+    const auto recovered = recoveryFolder();
+    assert(!recovered.empty() && access(raw, F_OK) != 0);
+    checkOldFile(recovered + "/" + cover);
+    checkOldFile(recovered + "/" + raw);
+    // A later scan and deletion must not consume old recovery folders.
+    assert(readFiles(dir.c_str()) && getTotalImages() == 1 && removeCapture(12));
+    checkOldFile(recovered + "/" + cover);
+    checkOldFile(recovered + "/" + raw);
+    removeFile(recovered + "/" + cover);
+    removeFile(recovered + "/" + raw);
+    assert(rmdir(recovered.c_str()) == 0);
+}
+
+static void stagedDeletionTests(const std::string &dir)
+{
+    const char *raw = "CAP00012.raw";
+    createFile(cover);
+    createFile(raw);
+    assert(readFiles(dir.c_str()));
+    for (auto action : {Fault::Full, Fault::LastMove, Fault::Sync, Fault::LastErase, Fault::LegacyFail})
+    {
+        syncs = 0;
+        restoring = false;
+        fault = action;
+        assert(!removeCapture(12));
+        fault = Fault::None;
+        checkOldFile(cover);
+        checkOldFile(raw);
+        assert(recoveryFolder().empty() && getTotalImages() == 1);
+    }
+
+    // Old FAT has neither no-replace rename nor hard links. On failure the
+    // staged data must remain accessible under the original base names.
+    restoring = false;
+    fault = Fault::LegacyFat;
+    assert(!removeCapture(12));
+    fault = Fault::None;
+    auto recovered = recoveryFolder();
+    assert(!recovered.empty() && access(raw, F_OK) != 0 && access(cover, F_OK) != 0);
+    for (auto *path : {raw, static_cast<const char *>(cover)})
+    {
+        checkOldFile(recovered + "/" + path);
+        assert(rename((recovered + "/" + path).c_str(), path) == 0);
+    }
+    assert(rmdir(recovered.c_str()) == 0);
+    fault = Fault::Legacy;
+    assert(removeCapture(12) && recoveryFolder().empty());
+    fault = Fault::None;
+    puts("PASS full card, staged sync and partial deletion failures, legacy rename and recoverable FAT fallback");
+
+    failedVideoDelete(dir);
+    restoreCollision(dir, Fault::Conflict);
+    restoreCollision(dir, Fault::LegacyConflict);
+    puts("PASS no overwrite on restore collision and no reuse of interrupted recovery folders");
+
+    for (auto action : {Fault::FinalSync, Fault::FinalCollision})
+    {
+        createFile(cover);
+        assert(readFiles(dir.c_str()));
+        fault = action;
+        assert(!removeCapture(12) && !stageRemoved);
+        fault = Fault::None;
+        assert(recoveryFolder().empty() && getTotalImages() == 1);
+        assert(readFiles(dir.c_str()));
+        if (action == Fault::FinalCollision)
+        {
+            checkReplacement();
+            assert(getTotalImages() == 1 && removeCapture(12));
+        }
+        assert(getTotalImages() == 0);
+    }
+    puts("PASS final directory sync failure and last-minute collision trigger a rescan");
+}
+
 static void workerTests(const std::string &dir)
 {
     assert(!galleryIndexBusy() && getTotalImages() == 0);
@@ -322,6 +572,7 @@ int main()
     assert(mkdtemp(dir) && chdir(dir) == 0);
     fileTests(dir);
     changedFileTests(dir);
+    stagedDeletionTests(dir);
     workerTests(dir);
     largeDirectoryTests(dir);
     assert(chdir("/") == 0 && rmdir(dir) == 0);

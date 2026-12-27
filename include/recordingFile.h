@@ -41,6 +41,8 @@ private:
     timeline::Writer log;
     bool timelineEnabled = false, timelineFailed = false;
     int coverBytes = 0;
+    int accessWatch = -1;
+    uint32_t streamCrc = 0;
     static int writePacket(void *opaque, uint8_t *data, int size);
     bool attachOutput();
     bool companionsAbsent() const;

@@ -1,5 +1,6 @@
 #include <cerrno>
 #include "runtimeStats.h"
+#include "diagnosticLog.h"
 #include "my_main.h"
 #include "lv_drivers/display/sunxifb.h"
 
@@ -32,7 +33,7 @@ int main()
     camera_ui_init();
     switch (settings_source())
     {
-    case SettingsSource::Recovered: camera_notice("SETTINGS RECOVERED"); break;
+    case SettingsSource::Recovered: camera_notice("SETTINGS RECOVERED\nLOW-V SHUTDOWN OFF"); break;
     case SettingsSource::Damaged: camera_notice("SETTINGS RESET"); break;
     case SettingsSource::Unsupported: camera_notice("NEWER SETTINGS FILE"); break;
     case SettingsSource::Unavailable: camera_notice("SETTINGS UNAVAILABLE"); break;
@@ -45,19 +46,27 @@ int main()
     HAL::lv_loop();
 
     // No more UI callbacks may enqueue work. Join before asking the STC8 to cut power.
+    // A worker may have handed its error to the last UI tick immediately
+    // before shutdown. Keep it even if the screen has not refreshed yet.
+    const bool recentError = camera_recent_save_error();
     const bool gallerySaved = stopGallery();
     const bool videoSaved = videoPlayer.stop();
     const bool photoSaved = cameraWorker.stop();
     PowerManager_stop();
+    const bool logsSaved = diagnosticLog.stop();
+    const bool profileSaved = profile_finish();
     const bool settingsSaved = settings_write(globalSettings);
     sync();
-    const bool ok = gallerySaved && videoSaved && photoSaved && settingsSaved;
+    const bool ok = !recentError && gallerySaved && videoSaved && photoSaved && settingsSaved && logsSaved && profileSaved;
     if (!ok)
-        fprintf(stderr, "Save error: video=%d photo=%d settings=%d gallery=%d\n",
-                videoSaved, photoSaved, settingsSaved, gallerySaved);
+        fprintf(stderr, "Save error: video=%d photo=%d settings=%d gallery=%d diagnostics=%d profile=%d recent=%d\n",
+                videoSaved, photoSaved, settingsSaved, gallerySaved, logsSaved, profileSaved, recentError);
     if (global_poweroff_request)
     {
-        camera_notice(ok ? "Power off" : "SAVE ERROR");
+        if (ok)
+            camera_notice("Power off");
+        else
+            camera_save_error("SAVE ERROR");
         lv_refr_now(nullptr);
         usleep(ok ? 500000 : 2000000);
         PowerManager_powerOff();

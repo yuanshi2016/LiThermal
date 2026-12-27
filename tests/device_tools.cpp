@@ -1,4 +1,5 @@
 #include "deviceTools.h"
+#include "diagnosticLog.h"
 #include <lvgl.h>
 #include <algorithm>
 #include <cassert>
@@ -172,6 +173,90 @@ int main()
     act(1);
     press(Action::Save);
     assert(s.recordTemperature);
+    act(1);
+    press();
+    check("节能与电池");
+    press();
+    act(2);
+    press(Action::Save);
+    assert(s.dimSeconds == 30);
+    act(1);
+    press();
+    act(1);
+    press(Action::Save);
+    assert(s.offSeconds == 60);
+    act(1);
+    press();
+    act(24);
+    act(21);
+    press(Action::Save);
+    assert(s.warnMv == 3200);
+    act(1);
+    render("power");
+    press();
+    act(24);
+    act(24);
+    press();
+    assert(!s.shutdownMv);
+    check("确认启用低压自动关机");
+    cancel();
+    assert(!s.shutdownMv);
+    press();
+    act(24);
+    act(24);
+    press();
+    press(Action::Save);
+    assert(s.shutdownMv == s.warnMv);
+    cancel();
+    act(1);
+    press();
+    check("诊断与备份");
+    render("service");
+    assert(!device::statsRequested());
+    press();
+    assert(device::metricsVisible() && !device::coversPreview() && device::statsRequested());
+    DiagnosticSnapshot stats{};
+    stats.video.enabled = true;
+    device::refreshMetrics(stats, 1000);
+    stats.video.decoded = stats.video.converted = stats.video.delivered = 25;
+    stats.video.decodeUs = 25000;
+    stats.video.convertUs = 50000;
+    stats.video.deliveryUs = 215000;
+    stats.video.maxDeliveryUs = 29000;
+    stats.sampling.requests = 10;
+    stats.sampling.elapsedMs = 75;
+    device::refreshMetrics(stats, 2000);
+    render("statistics");
+    check("25.0 / 25.0 fps");
+    check("1.0 / 2.0 ms");
+    check("8.6 / 29.0 ms");
+    stats.video.decoded = stats.video.converted = stats.video.delivered = UINT32_MAX;
+    stats.video.decodeUs = stats.video.convertUs = stats.video.maxDeliveryUs = UINT64_MAX;
+    stats.dropped = stats.panFailures = stats.sampling.timeouts = UINT32_MAX;
+    device::refreshMetrics(stats, 3500);
+    render();
+    cancel();
+    assert(!device::metricsVisible() && device::statsRequested());
+    act(1);
+    press();
+    act(-1);
+    press();
+    assert(!device::statsRequested());
+    act(1);
+    press(Action::Export);
+    act(1);
+    press();
+    cancel();
+    press();
+    press(Action::Backup);
+    act(1);
+    press();
+    act(1);
+    press();
+    press(Action::Restore);
+    act(1);
+    press();
+    check("应用版本");
     act(0, false, false, true, Action::Close);
     for (int i = 0; i < 25; ++i)
     {

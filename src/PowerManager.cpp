@@ -1,3 +1,4 @@
+#include "powerPolicy.h"
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -16,7 +17,7 @@ using Clock = std::chrono::steady_clock;
 using std::chrono::milliseconds;
 constexpr milliseconds transactionTimeout{100};
 constexpr milliseconds sampleInterval{500};
-constexpr milliseconds sampleLifetime{1500};
+constexpr milliseconds sampleLifetime{BatteryFreshMs};
 constexpr uint8_t readAdc = 0x58, readCharging = 0x59, powerOff = 0x6a;
 int serial_fd = -1;
 
@@ -123,7 +124,7 @@ BatterySample readBattery()
     const int mv = (adc[0] << 8) | adc[1];
     // Assume a single-cell reading in millivolts. The wide 1.0–5.5 V window
     // only rejects implausible data. It has no role in charge or cutoff policy.
-    if (mv < 1000 || mv > 5500 || !query(readCharging, &status, 1, deadline) || status > 1)
+    if (!validBatteryMv(mv) || !query(readCharging, &status, 1, deadline) || status > 1)
         return {};
     const auto now = Clock::now();
     if (now >= deadline)
@@ -134,25 +135,48 @@ BatterySample readBattery()
 std::thread batteryWorker;
 std::mutex stateMutex;
 std::condition_variable stateChanged;
-bool watching, stopping;
+bool menuWatch, monitorWatch, stopping;
 unsigned watchGeneration;
+uint32_t sampleSequence;
 BatterySample latest{};
+
+// Both consumers share one transaction stream. Only a transition to or
+// from zero consumers invalidates the outstanding UART request.
+void watch(bool &consumer, bool enabled)
+{
+    const bool wasWatching = menuWatch || monitorWatch;
+    consumer = enabled && !stopping;
+    if (wasWatching != (menuWatch || monitorWatch))
+    {
+        ++watchGeneration;
+        latest = {};
+        stateChanged.notify_one();
+    }
+}
+
+bool freshBattery()
+{
+    return latest.millivolts && Clock::now() - latest.received < sampleLifetime;
+}
 
 void runBatteryWorker()
 {
     std::unique_lock<std::mutex> lock(stateMutex);
     while (true)
     {
-        stateChanged.wait(lock, [] { return stopping || watching; });
+        stateChanged.wait(lock, [] { return stopping || menuWatch || monitorWatch; });
         if (stopping)
             return;
         const auto request = watchGeneration;
         lock.unlock();
         const BatterySample sample = readBattery();
         lock.lock();
-        // Reject a reply from a previous visit to the menu.
+        // Reject a reply from a previous monitoring period.
         if (watchGeneration != request || stopping)
             continue;
+        // Include failures so even a busy UI can detect a gap in valid reads.
+        if (!++sampleSequence)
+            ++sampleSequence;
         latest = sample;
         stateChanged.wait_for(lock, sampleInterval, [request] {
             return stopping || watchGeneration != request;
@@ -164,18 +188,23 @@ void runBatteryWorker()
 void PowerManager_watchBattery(bool enabled)
 {
     std::lock_guard<std::mutex> lock(stateMutex);
-    if (watching == enabled)
-        return;
-    watching = enabled;
-    ++watchGeneration;
-    latest = {};
-    stateChanged.notify_one();
+    watch(menuWatch, enabled);
+}
+
+PowerBattery PowerManager_monitorBattery(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(stateMutex);
+    watch(monitorWatch, enabled);
+    if (!monitorWatch || !freshBattery())
+        return {};
+    const auto received = std::chrono::duration_cast<milliseconds>(latest.received.time_since_epoch());
+    return {sampleSequence, latest.millivolts, latest.charging, static_cast<uint64_t>(received.count())};
 }
 
 bool PowerManager_getBattery(int16_t &millivolts, bool &charging)
 {
     std::lock_guard<std::mutex> lock(stateMutex);
-    const bool valid = latest.millivolts && Clock::now() - latest.received < sampleLifetime;
+    const bool valid = freshBattery();
     millivolts = valid ? latest.millivolts : 0;
     charging = valid && latest.charging;
     return valid;
@@ -193,6 +222,7 @@ void PowerManager_stop()
     {
         std::lock_guard<std::mutex> lock(stateMutex);
         stopping = true;
+        menuWatch = monitorWatch = false;
         latest = {};
         stateChanged.notify_one();
     }

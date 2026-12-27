@@ -30,6 +30,9 @@ typedef struct settingsStorage_t
     uint32_t enableHighAlarm, enableLowAlarm, showPeak;
     int32_t highLimitC, lowLimitC;
     uint32_t recordTemperature;
+
+    // v3. Zero disables the respective idle and battery actions.
+    uint32_t dimSeconds, offSeconds, warnMv, shutdownMv;
 } settingsStorage_t;
 extern settingsStorage_t globalSettings;
 #define GRAPH_DATA_SOURCE_MAX 0
@@ -42,3 +45,10 @@ bool settings_valid(const settingsStorage_t &settings);
 void settings_default();
 void settings_load();
 bool settings_write(const settingsStorage_t &settings);
+
+// Manual profiles have their own file, separate from automatic recovery.
+// These entry points and all global settings are owned by the main thread.
+enum class ProfileState { Idle, Saving, Loading, Saved, Loaded, Failed };
+bool profile_start(bool load);
+ProfileState profile_poll();
+bool profile_finish();

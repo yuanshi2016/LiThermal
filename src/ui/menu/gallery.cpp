@@ -300,7 +300,7 @@ static void full_screen_hide()
     current_state = GALLERY_STATE_LIST;
 }
 
-static void rescanGallery(const char *message);
+static void rescanGallery();
 
 static void showFrameTemperature(const timeline::Playback &frame)
 {
@@ -341,7 +341,10 @@ static void updateGalleryFrame(lv_timer_t *)
                 const bool changed = frame->mediaChanged;
                 full_screen_hide();
                 if (changed)
-                    rescanGallery("MEDIA CHANGED");
+                {
+                    rescanGallery();
+                    camera_notice("MEDIA CHANGED");
+                }
                 else
                     camera_notice("MEDIA ERROR");
                 return;
@@ -522,13 +525,12 @@ static void releaseGalleryCards()
     }
 }
 
-static void rescanGallery(const char *message)
+static void rescanGallery()
 {
     releaseGalleryCards();
     current_state = GALLERY_STATE_SCANNING;
     lv_label_set_text(lbl_fileid, "Scanning...");
     startGalleryIndex();
-    camera_notice(message);
 }
 
 static void stopIndexTimer();
@@ -575,12 +577,10 @@ static void reportDeleteError()
     deleteFailed = true;
     deleteFailedAt = lv_tick_get();
     if (current_state == GALLERY_STATE_CLOSED)
-    {
         startGalleryIndex();
-        camera_notice("DELETE ERROR");
-    }
     else
-        rescanGallery("DELETE ERROR");
+        rescanGallery();
+    camera_save_error("DELETE ERROR");
 }
 
 static void createDeleteButton()

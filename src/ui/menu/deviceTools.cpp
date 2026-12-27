@@ -1,5 +1,10 @@
 #include "deviceTools.h"
 #include "my_main.h"
+#include "diagnosticLog.h"
+
+#ifndef LITHERMAL_REVISION
+#define LITHERMAL_REVISION "local"
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -15,7 +20,9 @@ enum Field
 {
     Home, View, Module, Alerts, Timeline,
     Light, Contrast, Noise, Spatial, Temporal, Detail, Strength,
-    Hot, Upper, Cold, Lower, Peak, Reset
+    Hot, Upper, Cold, Lower, Peak, Reset,
+    Power, Service, Dim, Blank, Warn, Shutdown,
+    Metrics, Collect, Export, Backup, Restore, Version
 };
 struct Item
 {
@@ -27,7 +34,9 @@ const Item home[] = {
     {View, "预览调节", "仅调整本机画面，原视频保持不变"},
     {Module, "模组图像", "降噪和细节增强会改变模组输出"},
     {Alerts, "测温提醒", "设置上下限，查看本次连接的峰值"},
-    {Timeline, "录像温度记录", "下次录像开始时生效，另存 CSV"}
+    {Timeline, "录像温度记录", "下次录像开始时生效，另存 CSV"},
+    {Power, "节能与电池", "闲置调暗、息屏和低压提醒"},
+    {Service, "诊断与备份", "查看性能，导出日志或管理设置"}
 };
 const Item view[] = {
     {Light, "画面亮度", "旋转预览效果，默认 50"},
@@ -48,6 +57,27 @@ const Item alerts[] = {
     {Peak, "保持峰值", "显示本次连接中采到的最高温度"},
     {Reset, "重置峰值", "按下旋钮，从下一笔有效温度开始"}
 };
+const Item power[] = {
+    {Dim, "闲置调暗", "转动或按键唤醒，首次操作仅唤醒"},
+    {Blank, "自动息屏", "息屏时仍可录像，按键唤醒"},
+    {Warn, "低压提醒", "电压单位为 mV，请按实测设置"},
+    {Shutdown, "低压关机", "启用前请核实电压，倒计时可取消"}
+};
+const Item service[] = {
+    {Metrics, "运行统计", "进入后开始采集，退出后可手动关闭"},
+    {Collect, "性能采集", "仅本次开机有效"},
+    {Export, "导出诊断", "另存到 UDISK，不含图片和温度"},
+    {Backup, "备份设置", "保存当前设置，替换上次手动备份"},
+    {Restore, "恢复设置", "恢复手动备份，低压关机将关闭"},
+    {Version, "应用版本", "显示当前应用的提交编号"}
+};
+const Item metrics[] = {
+    {Metrics, "解码 / 交付", ""}, {Metrics, "解码 / 转换", ""},
+    {Metrics, "交付均值 / 峰值", ""}, {Metrics, "采样均值 / 超时", ""},
+    {Metrics, "未显示 / 重连", ""}, {Metrics, "丢屏 / 显示异常", ""}
+};
+uint32_t collect = 0;
+char counters[Rows][48]{};
 struct Row
 {
     lv_obj_t *box, *name, *value;
@@ -59,7 +89,7 @@ struct Panel
     Row rows[Rows];
     Field page = Home;
     unsigned cursor = 0;
-    bool editing = false;
+    bool editing = false, confirming = false;
     int draft = 0;
 };
 Panel panel{};
@@ -83,6 +113,9 @@ Page page()
     case View: return pageOf("预览调节", view);
     case Module: return pageOf("模组图像", module);
     case Alerts: return pageOf("测温提醒", alerts);
+    case Power: return pageOf("节能与电池", power);
+    case Service: return pageOf("诊断与备份", service);
+    case Metrics: return pageOf("运行统计", metrics);
     default: return pageOf("高级设置", home);
     }
 }
@@ -124,16 +157,63 @@ Binding bind(Field field)
     case Cold: return {&s.enableLowAlarm};
     case Lower: return {nullptr, &s.lowLimitC, -273, s.highLimitC - 1};
     case Peak: return {&s.showPeak};
+    case Dim: return {&s.dimSeconds, nullptr, 0, 3600};
+    case Blank: return {&s.offSeconds, nullptr, 0, 3600};
+    case Warn: return {&s.warnMv, nullptr, 0, 5500};
+    case Shutdown: return {&s.shutdownMv, nullptr, 0, 5500};
+    case Collect: return {&collect};
     default: return {};
     }
 }
 
+int powerStep(Field field, int old, bool up)
+{
+    const auto &s = globalSettings;
+    int value = old;
+    if (field == Dim || field == Blank)
+    {
+        for (int n : {0, 15, 30, 60, 120, 300, 600, 900, 1800, 3600})
+        {
+            if (n && field == Dim && s.offSeconds && n >= int(s.offSeconds))
+                continue;
+            if (n && field == Blank && s.dimSeconds && n <= int(s.dimSeconds))
+                continue;
+            if (up && n > old)
+                return n;
+            if (!up && n < old)
+                value = n;
+        }
+        return value;
+    }
+    const int minimum = (field == Warn && s.shutdownMv) ? int(s.shutdownMv) : 1000;
+    const int maximum = (field == Shutdown && s.warnMv) ? int(s.warnMv) : 5500;
+    if (up)
+        return old ? std::min(old + 50, maximum) : minimum;
+    return old <= minimum ? 0 : std::max(old - 50, minimum);
+}
+
 const char *describe(Field f, bool draft, char (&value)[32])
 {
+    if (f == Version)
+        return LITHERMAL_REVISION;
+    if (f == Backup || f == Restore || f == Export)
+        return "执行";
     const Binding b = bind(f);
     if (!b.editable())
         return f == Reset ? "执行" : ">";
     const int n = draft ? panel.draft : b.read();
+    if (f == Dim || f == Blank || f == Warn || f == Shutdown)
+    {
+        if (!n)
+            return "关闭";
+        if (f == Warn || f == Shutdown)
+            snprintf(value, sizeof(value), "%d mV", n);
+        else if (!(n % 60))
+            snprintf(value, sizeof(value), "%d 分钟", n / 60);
+        else
+            snprintf(value, sizeof(value), "%d 秒", n);
+        return value;
+    }
     if (b.options)
         return b.options[std::min(std::max(n, 0), b.high)];
     if (b.high == 1 && !b.degrees)
@@ -190,6 +270,9 @@ void render()
     lv_label_set_text(panel.title, menu.heading);
     snprintf(text, sizeof(text), "%02u / %02u", panel.cursor + 1, menu.count);
     lv_label_set_text(panel.position, text);
+    const bool stats = panel.page == Metrics;
+    if (stats)
+        lv_label_set_text(panel.position, "LIVE");
     const int pitch = std::min(37, 156 / int(menu.count));
     for (unsigned i = 0; i < Rows; ++i)
     {
@@ -198,7 +281,8 @@ void render()
         if (i >= menu.count)
             continue;
         const auto &item = menu.items[i];
-        const bool active = panel.cursor == i, editing = active && panel.editing;
+        const bool active = !stats && panel.cursor == i;
+        const bool editing = active && (panel.editing || panel.confirming);
         lv_obj_set_y(row.box, 36 + int(i) * pitch);
         lv_obj_set_height(row.box, pitch - 2);
         lv_obj_set_style_bg_color(row.box, lv_color_hex(editing ? 0x4c3721 : active ? Selected : Card), 0);
@@ -206,13 +290,28 @@ void render()
         lv_obj_set_style_text_color(row.value, lv_color_hex(editing ? Amber : active ? Mint : Text), 0);
         lv_label_set_text(row.name, item.title);
         char value[32];
-        const char *description = describe(item.field, editing, value);
+        const char *description = stats ? (counters[i][0] ? counters[i] : "--") :
+                                  describe(item.field, panel.editing && active, value);
         if (editing)
         {
             snprintf(text, sizeof(text), "<  %s  >", description);
             description = text;
         }
         lv_label_set_text(row.value, description);
+    }
+    if (panel.confirming)
+    {
+        const char *question = choice.field == Backup ? "确认替换手动备份" :
+                               choice.field == Restore ? "确认恢复设置并关闭低压关机" : "确认启用低压自动关机";
+        lv_label_set_text(panel.tip, question);
+        lv_label_set_text(panel.keys, "再次按下确认      F2 取消");
+        return;
+    }
+    if (stats)
+    {
+        lv_label_set_text(panel.tip, "交付耗时从解码完成算起");
+        lv_label_set_text(panel.keys, "F2 返回      F3 退出");
+        return;
     }
     lv_label_set_text(panel.tip, choice.tip);
     lv_label_set_text(panel.keys, panel.editing ? "按下确认     F2 撤销     F3 退出" :
@@ -264,7 +363,17 @@ Action input(int steps, bool enter, bool back, bool exit)
     Action action = Action::None;
     if (back)
     {
-        if (panel.editing)
+        if (panel.confirming)
+        {
+            panel.confirming = false;
+            panel.editing = false;
+        }
+        else if (panel.page == Metrics)
+        {
+            panel.page = Service;
+            panel.cursor = 0;
+        }
+        else if (panel.editing)
             panel.editing = false;
         else if (panel.page != Home)
         {
@@ -280,15 +389,39 @@ Action input(int steps, bool enter, bool back, bool exit)
     }
     else if (exit)
         return close();
+    else if (panel.page == Metrics)
+        return Action::None;
+    else if (panel.confirming)
+    {
+        panel.editing = panel.confirming = false;
+        if (enter && !steps)
+        {
+            if (field == Shutdown)
+            {
+                binding.apply(panel.draft);
+                action = Action::Save;
+            }
+            else
+                action = field == Backup ? Action::Backup : Action::Restore;
+        }
+    }
     else if (enter)
     {
-        if (panel.editing)
+        if (field == Version)
+            return Action::None;
+        if (field == Backup || field == Restore ||
+            (field == Shutdown && panel.editing && panel.draft && panel.draft != binding.read()))
+            panel.confirming = true;
+        else if (field == Export)
+            action = Action::Export;
+        else if (panel.editing)
         {
             panel.editing = false;
             if (panel.draft != binding.read())
             {
                 binding.apply(panel.draft);
-                action = Action::Save;
+                if (field != Collect)
+                    action = Action::Save;
             }
         }
         else if (binding.editable())
@@ -300,6 +433,12 @@ Action input(int steps, bool enter, bool back, bool exit)
             action = Action::ResetPeak;
         else
         {
+            if (field == Metrics)
+            {
+                if (!collect)
+                    memset(counters, 0, sizeof(counters));
+                collect = 1;
+            }
             panel.page = field;
             panel.cursor = 0;
         }
@@ -309,7 +448,13 @@ Action input(int steps, bool enter, bool back, bool exit)
         int change = std::min(24, std::max(-24, steps));
         if (binding.degrees && (change > 3 || change < -3))
             change *= 5;
-        panel.draft = std::max(binding.low, std::min(binding.high, panel.draft + change));
+        if (panel.page == Power)
+        {
+            for (int i = 0; i < std::abs(change); ++i)
+                panel.draft = powerStep(field, panel.draft, change > 0);
+        }
+        else
+            panel.draft = std::max(binding.low, std::min(binding.high, panel.draft + change));
     }
     else
     {
@@ -322,7 +467,52 @@ Action input(int steps, bool enter, bool back, bool exit)
     return action;
 }
 
-bool coversPreview() { return panel.root && !tuning(); }
+bool statsRequested() { return collect != 0; }
+bool metricsVisible() { return panel.root && panel.page == Metrics; }
+bool coversPreview() { return panel.root && !tuning() && !metricsVisible(); }
+
+void refreshMetrics(const DiagnosticSnapshot &s, uint64_t now)
+{
+    // Rate over the current interval, averages since collection was enabled.
+    static uint64_t previous;
+    static VideoStats old;
+    const auto &v = s.video;
+    if (!v.enabled || !collect || v.decoded < old.decoded || v.delivered < old.delivered || previous > now)
+    {
+        previous = 0;
+        old = {};
+        memset(counters, 0, sizeof(counters));
+        if (!v.enabled || !collect)
+            return;
+    }
+    if (previous && now - previous < 1000)
+        return;
+    if (previous)
+    {
+        const auto rate = [now](uint64_t count) {
+            return std::min(999.9, count * 1000.0 / (now - previous));
+        };
+        snprintf(counters[0], 48, "%.1f / %.1f fps", rate(v.decoded - old.decoded),
+                 rate(v.delivered - old.delivered));
+    }
+    const auto millis = [](uint64_t micros, uint64_t count) {
+        return count ? std::min(9999.9, (micros / 1000.0) / count) : 0.0;
+    };
+    const auto count = [](uint64_t value) { return unsigned(std::min<uint64_t>(99999, value)); };
+    if (v.converted && v.decoded)
+        snprintf(counters[1], 48, "%.1f / %.1f ms", millis(v.decodeUs, v.decoded), millis(v.convertUs, v.converted));
+    if (v.delivered)
+        snprintf(counters[2], 48, "%.1f / %.1f ms", millis(v.deliveryUs, v.delivered), millis(v.maxDeliveryUs, 1));
+    if (s.sampling.requests)
+        snprintf(counters[3], 48, "%u ms / %u", count(s.sampling.elapsedMs / s.sampling.requests),
+                 count(s.sampling.timeouts));
+    snprintf(counters[4], 48, "%u / %u", count(v.replaced), count(v.reconnects));
+    snprintf(counters[5], 48, "%u / %u", count(s.dropped), count(s.cacheFailures + s.blitFailures + s.panFailures));
+    previous = now;
+    old = v;
+    if (metricsVisible())
+        render();
+}
 
 void previewTone(const settingsStorage_t &s, unsigned &brightness, unsigned &contrast)
 {

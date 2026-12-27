@@ -12,6 +12,7 @@ typedef int32_t s32;
 #include <sunxi_display2.h>
 #include <sys/ioctl.h>
 #include "my_main.h"
+#include "powerPolicy.h"
 static int backlight_fd = -1;
 static unsigned long args[4];
 
@@ -48,25 +49,24 @@ static int Backlight_getCurrent_internal()
     return 255;
 }
 
-static void Backlight_setCurrent_internal(int new_backlight)
+static bool Backlight_setCurrent_internal(int new_backlight)
 {
-    if (backlight_fd < 0)
-        return;
-    if (new_backlight > 255)
-        new_backlight = 255;
+    if (backlight_fd < 0 || new_backlight < 0 || new_backlight > 255)
+        return false;
     args[0] = 0;
     args[1] = gamma_lut[new_backlight];
     args[2] = 0;
-    ioctl(backlight_fd, DISP_LCD_SET_BRIGHTNESS, args);
+    return ioctl(backlight_fd, DISP_LCD_SET_BRIGHTNESS, args) >= 0;
 }
 
 void ui_brightnessSlider_create();
 void ui_brightnessSlider_show(int current_brightness);
 static lv_timer_t *brightnessTimer;
+static ScreenMode screen = ScreenMode::Normal;
 
 static void refreshBacklight(lv_timer_t *timer)
 {
-    const int target = static_cast<int>(globalSettings.brightness);
+    const int target = powerBrightness(ScreenMode::Normal, globalSettings.brightness);
     if (target != current_backlight)
     {
         current_backlight += target > current_backlight ? 1 : -1;
@@ -77,10 +77,28 @@ static void refreshBacklight(lv_timer_t *timer)
         lv_timer_pause(timer);
 }
 
+void Backlight_apply(ScreenMode mode)
+{
+    // A transient driver error on wake must not leave the display dark.
+    static bool retry;
+    static uint32_t failedAt;
+    if (mode == screen && (!retry || lv_tick_elaps(failedAt) < 500))
+        return;
+    screen = mode;
+    // Stop a user-initiated fade before blanking. Wake immediately to the
+    // saved setting, without changing it or displaying a brightness slider.
+    if (brightnessTimer)
+        lv_timer_pause(brightnessTimer);
+    current_backlight = powerBrightness(mode, globalSettings.brightness);
+    retry = backlight_fd >= 0 && !Backlight_setCurrent_internal(current_backlight);
+    if (retry)
+        failedAt = lv_tick_get();
+}
+
 void Backlight_set(int value)
 {
     globalSettings.brightness = value < 0 ? 0 : (value > 255 ? 255 : value);
-    if (brightnessTimer)
+    if (brightnessTimer && screen == ScreenMode::Normal)
         lv_timer_resume(brightnessTimer);
 }
 
@@ -92,7 +110,7 @@ void Backlight_step(int direction)
 
 void Backlight_init()
 {
-    backlight_fd = open("/dev/disp", O_RDWR, 0);
+    backlight_fd = open("/dev/disp", O_RDWR | O_CLOEXEC, 0);
     if (backlight_fd < 0)
     {
         printf("open /dev/disp failed.\n");

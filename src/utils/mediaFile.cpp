@@ -1,4 +1,8 @@
 #include "utils/mediaFile.h"
+#include "mediaStage.h"
+#include <cstdio>
+#include <sys/syscall.h>
+#include <time.h>
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -7,6 +11,9 @@
 #include <fcntl.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+
+// Older Tina musl headers expose the Linux syscall but no libc wrapper.
+extern "C" int renameat2(int, const char *, int, const char *, unsigned) noexcept __attribute__((weak));
 
 namespace
 {
@@ -22,12 +29,30 @@ bool validLeaf(const std::string &name)
            name.find('/') == std::string::npos && name.find('\0') == std::string::npos;
 }
 
-bool sameFile(const struct stat &a, const struct stat &b)
+bool sameFile(const struct stat &a, const struct stat &b, bool afterMove = false)
 {
     return S_ISREG(a.st_mode) && a.st_mode == b.st_mode && a.st_dev == b.st_dev && a.st_ino == b.st_ino &&
            a.st_nlink == 1 && b.st_nlink == 1 && a.st_size == b.st_size &&
            a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
-           a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
+           (afterMove || (a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec));
+}
+
+bool moveExclusive(int from, int to, const char *name)
+{
+    constexpr unsigned noReplace = 1; // Linux RENAME_NOREPLACE
+    if (renameat2)
+        return renameat2(from, name, to, name, noReplace) == 0;
+#ifdef SYS_renameat2
+    return syscall(SYS_renameat2, from, name, to, name, noReplace) == 0;
+#else
+    errno = ENOSYS;
+    return false;
+#endif
+}
+
+bool unsupportedMove()
+{
+    return errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP;
 }
 } // namespace
 
@@ -209,6 +234,114 @@ StorageError CaptureTarget::prepare(uint64_t required, StorageInfo *space)
     return required > info.availableBytes - StorageReserveBytes ? StorageError::Full : StorageError::None;
 }
 
+bool MediaStage::absent(int dir, const char *name)
+{
+    struct stat info;
+    return fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+}
+
+bool MediaStage::syncDirectory(int fd)
+{
+    StorageError error;
+    return syncStorage(fd, error, true);
+}
+
+bool MediaStage::stageAttached() const
+{
+    struct stat path, handle;
+    return fstat(stage, &handle) == 0 &&
+           fstatat(album, folder, &path, AT_SYMLINK_NOFOLLOW) == 0 &&
+           path.st_dev == handle.st_dev && path.st_ino == handle.st_ino && S_ISDIR(path.st_mode);
+}
+
+bool MediaStage::beginStage(int id)
+{
+    // Never reuse an interrupted deletion. If even mkdir cannot fit,
+    // leave every original untouched rather than unlinking public names.
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const unsigned nonce = unsigned(now.tv_nsec) ^ unsigned(now.tv_sec) ^ unsigned(getpid());
+    for (unsigned n = 0; n < 32; ++n)
+    {
+        if (id < 0)
+            snprintf(folder, sizeof(folder), ".lt-undo-%08x", nonce + n);
+        else
+            snprintf(folder, sizeof(folder), ".lt-del-%05d-%08x", id, nonce + n);
+        if (mkdirat(album, folder, 0700) == 0)
+        {
+            stage = openat(album, folder, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+            if (stage < 0)
+            {
+                // No file has moved. Only discard an empty directory.
+                unlinkat(album, folder, AT_REMOVEDIR);
+                return false;
+            }
+            return stageAttached() && syncDirectory(album);
+        }
+        if (errno != EEXIST)
+            break;
+    }
+    return false;
+}
+
+bool MediaStage::take(const char *name) const
+{
+    // Old kernels can move into this private directory with renameat.
+    // Never use a replacing rename to move back into the public album.
+    return stageAttached() && (moveExclusive(album, stage, name) ||
+           (unsupportedMove() && absent(stage, name) && renameat(album, name, stage, name) == 0));
+}
+
+bool MediaStage::putBack(const char *name) const
+{
+    if (!stageAttached())
+        return false;
+    if (moveExclusive(stage, album, name))
+        return true;
+    // linkat is also exclusive. Old FAT without either facility keeps the
+    // staged original for manual recovery.
+    return unsupportedMove() && linkat(stage, name, album, name, 0) == 0 && syncDirectory(album) &&
+           unlinkat(stage, name, 0) == 0;
+}
+
+bool MediaStage::finishStage()
+{
+    if (stage < 0)
+        return true;
+    bool ok = syncDirectory(stage);
+    // AT_REMOVEDIR never removes nonempty recovery directories.
+    if (!stageAttached() || unlinkat(album, folder, AT_REMOVEDIR) != 0)
+    {
+        fprintf(stderr, "Storage: check recovery directory %s\n", folder);
+        ok = false;
+    }
+    if (close(stage) != 0)
+        ok = false;
+    stage = -1;
+    return syncDirectory(album) && ok;
+}
+
+void discardMediaPart(int directory, const char *name, const struct stat &expected)
+{
+    // Pin the original inode across the move. It must still match the entry
+    // in private storage before any unlink, even after a public name swap.
+    const int pinned = openat(directory, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (pinned < 0)
+        return;
+    struct stat before, after, staged;
+    MediaStage job;
+    job.album = directory;
+    if (fstat(pinned, &before) == 0 && sameFile(expected, before) && job.beginStage() &&
+        fstatat(directory, name, &before, AT_SYMLINK_NOFOLLOW) == 0 && sameFile(expected, before) && job.take(name))
+    {
+        if (fstat(pinned, &after) != 0 || !sameFile(expected, after, true) || !job.stageAttached() ||
+            fstatat(job.stage, name, &staged, AT_SYMLINK_NOFOLLOW) != 0 || !sameFile(after, staged) ||
+            unlinkat(job.stage, name, 0) != 0)
+            job.putBack(name);
+    }
+    close(pinned);
+}
+
 bool MediaIdentity::remember(int fd, int64_t size)
 {
     struct stat current;
@@ -265,11 +398,8 @@ bool MediaIdentity::verify(int dir, const std::string &name, const void *data, s
 
 void MediaIdentity::rollback(int dir, const std::string &name, const void *data, size_t size) const
 {
-    if (verify(dir, name, data, size) && unlinkat(dir, name.c_str(), 0) == 0)
-    {
-        StorageError ignored;
-        syncStorage(dir, ignored, true);
-    }
+    if (verify(dir, name, data, size))
+        discardMediaPart(dir, name.c_str(), file);
 }
 
 bool writeMediaPart(int dir, const std::string &name, const void *data, size_t size,
@@ -345,7 +475,7 @@ static StorageError savePhoto(CaptureTarget target, const void *jpeg, size_t siz
         target.absent(".mjpeg") && target.absent(RecordingTimelineSuffix) &&
         (raw ? rawId.verify(dir, rawName, raw->data(), raw->size()) :
                                         target.absent(".raw")) &&
-        jpegId.verify(dir, jpegName, jpeg, size))
+        jpegId.verify(dir, jpegName, jpeg, size) && target.current())
         return StorageError::None;
 
     jpegId.rollback(dir, jpegName, jpeg, size);

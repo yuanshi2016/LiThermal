@@ -174,7 +174,7 @@ void Review::reportError()
 {
     failed = true;
     errorAt = lv_tick_get();
-    camera_notice("CSV ERROR");
+    camera_save_error("CSV ERROR");
 }
 
 bool Review::finish(bool notify)

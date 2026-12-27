@@ -1,4 +1,5 @@
 #include "utils/thermalFiles.h"
+#include "mediaStage.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -232,9 +233,8 @@ public:
         if (fd >= 0)
             close(fd);
         // MTP may have replaced or moved the output while it was syncing.
-        if (!published && written.st_mode &&
-            sameEntry(parent, name, written, false) && unlinkat(parent, name, 0) == 0)
-            syncFile(parent, true);
+        if (!published && written.st_mode && sameEntry(parent, name, written, false))
+            discardMediaPart(parent, name, written);
     }
 };
 

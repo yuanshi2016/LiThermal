@@ -3,13 +3,20 @@
 #include "my_main.h"
 #include "utils/tiny_jpeg.h"
 #include "deviceTools.h"
+#include "diagnosticLog.h"
+#include "lv_drivers/display/sunxifb.h"
 #include <cassert>
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <dirent.h>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <thread>
 
 settingsStorage_t globalSettings{};
 current_mode_t current_mode = MODE_MAINPAGE;
@@ -38,9 +45,21 @@ TemperatureSample CameraUtils::getTemperature()
 void waitboot_on_frame() {}
 bool galleryIndexBusy() { return false; }
 static int filenames;
-static bool covered;
+static bool covered, blanked, batteryWarning, failTarget;
+bool HAL::screenBlank() { return blanked; }
+bool HAL::lowBattery() { return batteryWarning; }
+sunxifb_stats_t sunxifb_get_stats() { return {}; }
 bool galleryCoversPreview() { return covered; }
-CaptureTarget allocateCaptureTarget() { return ++filenames == 1 ? "video" : "photo"; }
+static bool stress;
+static std::string clipName(int n) { return "clip" + std::to_string(n); }
+CaptureTarget allocateCaptureTarget()
+{
+    if (failTarget)
+        return {};
+    if (stress)
+        return clipName(++filenames);
+    return ++filenames == 1 ? "video" : "photo";
+}
 extern lv_obj_t *crosshairs_max_obj;
 
 template<class F>
@@ -59,6 +78,106 @@ static void until(F condition)
 }
 
 static bool hidden(lv_obj_t *obj) { return lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN); }
+
+static bool shows(lv_obj_t *obj, const char *text)
+{
+    return obj && lv_obj_check_type(obj, &lv_label_class) && !hidden(obj) &&
+           !strcmp(lv_label_get_text(obj), text);
+}
+
+static void checkSleepingFailure()
+{
+    blanked = true;
+    camera_ui_update();
+    camera_save_error("PHOTO ERROR");
+    auto *message = lv_obj_get_child(lv_layer_sys(), -1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+    assert(camera_recent_save_error());
+    blanked = false;
+    camera_ui_update();
+    camera_notice("PROFILE SAVED");
+    assert(camera_recent_save_error() && shows(message, "PHOTO ERROR"));
+    puts("PASS failure survives sleep and takes precedence over ordinary notices after wake");
+}
+
+static void checkMenuGraph(lv_timer_t *timer)
+{
+    auto *card = lv_obj_get_child(lv_scr_act(), 1);
+    auto *chart = lv_obj_get_child(card, 0);
+    assert(lv_obj_check_type(chart, &lv_chart_class));
+    auto *series = lv_chart_get_series_next(chart, nullptr);
+    const auto *values = lv_chart_get_y_array(chart, series);
+    const int count = lv_chart_get_point_count(chart);
+    const auto start = [&] { return lv_chart_get_x_start_point(chart, series); };
+    until([&] { return values[(start() + count - 1) % count] != LV_CHART_POINT_NONE; });
+    const int gap = start();
+    const int last = (gap + count - 1) % count;
+    const auto saved = values[last];
+    for (auto mode : {MODE_MAINMENU, MODE_SYSTEM_SETTINGS})
+    {
+        current_mode = mode;
+        camera_ui_update();
+        widget_graph_updateSettings();
+        assert(timer->paused);
+        lv_timer_ready(timer);
+        lv_timer_handler();
+        camera_ui_update();
+        assert(start() == (gap + 1) % count && values[gap] == LV_CHART_POINT_NONE);
+        assert(values[last] == saved);
+    }
+    current_mode = MODE_CAMERA_SETTINGS;
+    camera_ui_update();
+    assert(!timer->paused);
+    current_mode = MODE_MAINPAGE;
+    until([] { return uiTemperature.state == TemperatureState::Valid; });
+    puts("PASS main and system menus keep chart history with one break, live settings resume it");
+}
+
+static void checkErrorLayer()
+{
+    failTarget = true;
+    camera_record_toggle_dump_stream();
+    failTarget = false;
+    auto *system = lv_layer_sys();
+    auto *recording = lv_obj_get_child(system, -1);
+    assert(shows(recording, "REC ERROR") && !camera_media_busy() && !filenames);
+    camera_save_error("SETTINGS ERROR");
+    auto *message = lv_obj_get_child(system, -1);
+    camera_notice("SAVING DIAGNOSTICS");
+    assert(shows(message, "SETTINGS ERROR"));
+    // Simulate F3 opening the opaque tools panel after the camera's UI tick,
+    // followed by the battery poll placing its cancellation prompt on top.
+    current_mode = MODE_DEVICE_TOOLS;
+    device::open();
+    auto *tools = lv_obj_get_child(system, -1);
+    auto *battery = lv_label_create(system);
+    lv_label_set_text(battery, "LOW BATTERY   OFF IN 15 s\nPress any key to cancel");
+    lv_obj_set_style_pad_all(battery, 4, 0);
+    lv_obj_align(battery, LV_ALIGN_TOP_MID, 0, 28);
+    batteryWarning = true;
+    for (int i = 0; i < 5; ++i)
+    {
+        camera_ui_update();
+        assert(lv_obj_get_child(system, -1) == battery);
+        assert(lv_obj_get_index(recording) > lv_obj_get_index(tools));
+        assert(lv_obj_get_index(message) > lv_obj_get_index(tools));
+        assert(shows(recording, "REC ERROR") && shows(message, "SETTINGS ERROR"));
+    }
+    camera_save_error("PHOTO ERROR\nREAD ONLY");
+    assert(lv_obj_get_child(system, -1) == battery && shows(message, "PHOTO ERROR\nREAD ONLY"));
+    lv_obj_update_layout(system);
+    lv_area_t prompt{}, rec{}, center{};
+    lv_obj_get_coords(battery, &prompt);
+    lv_obj_get_coords(recording, &rec);
+    lv_obj_get_coords(message, &center);
+    assert(prompt.y2 < rec.y1 && rec.y2 < center.y1);
+    batteryWarning = false;
+    lv_obj_del(battery);
+    device::input(0, false, false, true);
+    current_mode = MODE_MAINPAGE;
+    until([] { return uiTemperature.state == TemperatureState::Valid; });
+    puts("PASS tool entry preserves simultaneous recording and save errors below the battery prompt");
+}
 
 static int openPeer()
 {
@@ -123,7 +242,146 @@ static void sendFrames(int peer, size_t bytes)
     }
 }
 
-int main()
+// Optional real-time stress run using the same loopback preview fixture.
+static int openFiles()
+{
+    DIR *dir = opendir("/proc/self/fd");
+    assert(dir);
+    int count = 0;
+    while (const auto *entry = readdir(dir))
+        count += entry->d_name[0] != '.';
+    assert(!closedir(dir));
+    return count - 1; // Exclude the inventory descriptor itself.
+}
+
+static unsigned long residentKiB()
+{
+    unsigned long pages, resident;
+    std::ifstream stat("/proc/self/statm");
+    assert(stat >> pages >> resident);
+    return resident * (sysconf(_SC_PAGESIZE) / 1024);
+}
+
+static void verifyClip(int n)
+{
+    const auto base = clipName(n);
+    std::atomic<bool> end{false};
+    VideoCodec codec(end);
+    const auto video = base + ".mjpeg";
+    struct stat info;
+    assert(!stat(video.c_str(), &info) && codec.open(video.c_str()));
+    timeline::Reader log;
+    assert(log.open(open((base + ".t.csv").c_str(), O_RDONLY), info.st_size));
+    unsigned frames = 0, valid = 0;
+    while (codec.readFrame())
+    {
+        timeline::Playback frame;
+        auto packet = codec.referenceFrame(false);
+        assert(packet.packet && log.next(packet.packet->data, packet.packet->size, frame));
+        ++frames;
+        valid += frame.valid;
+    }
+    assert(frames && valid && !log.active());
+    printf("clip=%d decoded=%u valid=%u\n", n, frames, valid);
+    codec.closeInput();
+    log.close();
+    assert(!unlink((base + ".jpeg").c_str()) && !unlink(video.c_str()) &&
+           !unlink((base + ".t.csv").c_str()));
+}
+
+static void soak(int peer, int minutes)
+{
+    using namespace std::chrono;
+    globalSettings.recordTemperature = 1;
+    videoPlayer.watchStorage(".");
+    // Raw TCP lacks RTSP's stream description. Seed the format probe before
+    // starting the rate-limited source, then drain the backlog before timing.
+    sendFrames(peer, 1100 * 1024);
+    const auto a = jpeg(72), b = jpeg(164);
+    std::atomic<bool> done{false};
+    std::thread sendStream([&] {
+        auto next = steady_clock::now();
+        for (uint32_t i = 0; !done; ++i)
+        {
+            const auto &frame = (i & 1u) ? a : b;
+            size_t offset = 0;
+            while (offset < frame.size())
+            {
+                const auto bytes = send(peer, frame.data() + offset, frame.size() - offset, MSG_NOSIGNAL);
+                assert(bytes > 0);
+                offset += bytes;
+            }
+            next += milliseconds(40);
+            std::this_thread::sleep_until(next);
+        }
+    });
+    until([] { return uiTemperature.state == TemperatureState::Valid; });
+    const auto warm = steady_clock::now() + seconds(9);
+    while (steady_clock::now() < warm)
+    {
+        camera_ui_update();
+        lv_timer_handler();
+        usleep(25000);
+    }
+    puts("minute,decoded,converted,hidden,delivered,replaced,reconnects,delivery_p95_us,rss_kib,fds");
+    fflush(stdout);
+    std::vector<uint64_t> delays;
+    delays.reserve(1600);
+    auto next = steady_clock::now();
+    auto initial = videoPlayer.stats();
+    auto old = initial;
+    for (int minute = 0; minute < minutes; ++minute)
+    {
+        delays.clear();
+        const auto before = old;
+        for (int tick = 0; tick < 2400; ++tick)
+        {
+            if (tick == 400 || tick == 800)
+                camera_record_toggle_dump_stream();
+            blanked = tick >= 520 && tick < 640;
+            if (tick == 1600)
+            {
+                current_mode = MODE_DEVICE_TOOLS;
+                device::open();
+            }
+            if (tick == 1720)
+            {
+                device::input(0, false, false, true);
+                current_mode = MODE_MAINPAGE;
+            }
+            globalSettings.imageContrast = tick >= 1000 && tick < 1400 ? 65 : 50;
+            camera_ui_update();
+            lv_timer_handler();
+            const auto stats = videoPlayer.stats();
+            if (stats.delivered > old.delivered)
+                delays.push_back(stats.deliveryUs - old.deliveryUs);
+            old = stats;
+            next += milliseconds(25);
+            std::this_thread::sleep_until(next);
+        }
+        assert(!delays.empty() && !camera_media_busy() && !camera_recent_save_error());
+        std::sort(delays.begin(), delays.end());
+        printf("%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%lu,%d\n", minute + 1,
+               (unsigned long long)(old.decoded - before.decoded),
+               (unsigned long long)(old.converted - before.converted),
+               (unsigned long long)(old.skipped - before.skipped),
+               (unsigned long long)(old.delivered - before.delivered),
+               (unsigned long long)(old.replaced - before.replaced),
+               (unsigned long long)(old.reconnects - before.reconnects),
+               (unsigned long long)delays[(delays.size() * 95 - 1) / 100], residentKiB(), openFiles());
+        fflush(stdout);
+    }
+    done = true;
+    sendStream.join();
+    assert(videoPlayer.stop() && cameraWorker.stop() && diagnosticLog.stop());
+    close(peer);
+    assert(old.decoded > initial.decoded && old.skipped > initial.skipped && filenames == minutes);
+    for (int n = 1; n <= minutes; ++n)
+        verifyClip(n);
+    puts("PASS loopback 25 Hz preview, recording, blank, menu, tone and temperature playback");
+}
+
+int main(int argc, char **argv)
 {
     av_log_set_level(AV_LOG_ERROR);
     char path[] = "/tmp/lithermal-live-ui-XXXXXX";
@@ -143,14 +401,29 @@ int main()
         return !hidden(status) && !strcmp(lv_label_get_text(status), text);
     };
     widget_graph_create();
+    auto *graphTimer = lv_timer_get_next(nullptr);
+    assert(graphTimer && graphTimer->period == 40);
     widget_graph_updateSettings();
     ui_crosshairs_create();
     cameraWorker.start();
     camera_ui_update();
     assert(labelIs("VIDEO OFFLINE") && hidden(preview));
+    if (argc == 1)
+        checkSleepingFailure();
 
     videoPlayer.setStatsEnabled(true);
     const int peer = openPeer();
+    if (argc == 3 && !strcmp(argv[1], "--soak"))
+    {
+        char *tail = nullptr;
+        const auto minutes = strtol(argv[2], &tail, 10);
+        assert(tail && !*tail && minutes >= 1 && minutes <= 120);
+        stress = true;
+        soak(peer, int(minutes));
+        assert(chdir("/") == 0 && rmdir(path) == 0);
+        return 0;
+    }
+    assert(argc == 1);
     sendFrames(peer, 1100 * 1024);
     until([] { return uiTemperature.state == TemperatureState::Valid; });
     assert(!hidden(preview) && hidden(status) && !hidden(crosshairs_max_obj));
@@ -166,12 +439,15 @@ int main()
     assert(uiTemperature.state == TemperatureState::Valid);
     globalSettings.colorPalette = 3;
     until([&] { return hidden(control); });
+    checkMenuGraph(graphTimer);
+    checkErrorLayer();
     // Keep receiving MJPEG but stop converting frames behind a full photo.
     current_mode = MODE_GALLERY;
     covered = true;
-    until([&] { return videoPlayer.stats().skipped >= 3; });
+    const auto galleryBefore = videoPlayer.stats().skipped;
+    until([&] { return videoPlayer.stats().skipped >= galleryBefore + 3; });
     assert(hidden(preview) && hidden(status) && !camera_media_busy());
-    assert(hidden(alarm) && hidden(peak));
+    assert(hidden(alarm) && hidden(peak) && graphTimer->paused);
     const auto before = videoPlayer.stats();
     for (int i = 0; i < 4; ++i)
     {
@@ -194,9 +470,20 @@ int main()
     device::open();
     const auto hiddenFrames = videoPlayer.stats().skipped;
     until([&] { return videoPlayer.stats().skipped >= hiddenFrames + 15; });
-    assert(uiTemperature.state != TemperatureState::Valid && !hidden(dot));
+    assert(uiTemperature.state != TemperatureState::Valid && !hidden(dot) && graphTimer->paused);
+    widget_graph_updateSettings(); // A profile restore cannot restart a covered chart.
+    assert(graphTimer->paused);
     device::input(0, false, false, true);
     current_mode = MODE_MAINPAGE;
+    blanked = true;
+    const auto beforeSleep = videoPlayer.stats();
+    until([&] { return videoPlayer.stats().skipped >= beforeSleep.skipped + 12; });
+    assert(hidden(preview) && !hidden(dot) && videoPlayer.stats().converted == beforeSleep.converted);
+    assert(graphTimer->paused);
+    blanked = false;
+    until([&] { return !hidden(preview); });
+    assert(!graphTimer->paused);
+    camera_export_diagnostics();
 
     // Hold the socket open. The measurement endpoint still replies immediately.
     until([&] { return labelIs("VIDEO HOLD"); });
@@ -258,6 +545,23 @@ int main()
     until([&] { return labelIs("VIDEO OFFLINE"); });
     assert(hidden(preview) && hidden(crosshairs_max_obj) && hidden(alarm) && hidden(peak));
     assert(videoPlayer.stop() && cameraWorker.stop());
+    assert(!camera_recent_save_error());
+    camera_notice("PROFILE SAVED");
+    assert(shows(lv_obj_get_child(lv_layer_sys(), -1), "PROFILE SAVED"));
+    camera_save_error("SYNTHETIC SAVE ERROR");
+    auto *error = lv_obj_get_child(lv_layer_sys(), -1);
+    camera_notice("Power off");
+    assert(camera_recent_save_error() && shows(error, "SYNTHETIC SAVE ERROR"));
+    camera_save_error("SAVE ERROR");
+    assert(shows(error, "SAVE ERROR"));
+    assert(diagnosticLog.stop());
+    std::ifstream report("DIAG0001.TXT");
+    assert(report);
+    std::string summary{std::istreambuf_iterator<char>(report), {}};
+    assert(summary.find("video_session=") != std::string::npos &&
+           summary.find("tcp://") == std::string::npos && summary.find("28.500000") == std::string::npos);
+    report.close();
+    assert(unlink("DIAG0001.TXT") == 0);
     std::ifstream timeline("video.t.csv");
     assert(timeline);
     std::string log{std::istreambuf_iterator<char>(timeline), {}};

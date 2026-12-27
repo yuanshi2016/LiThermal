@@ -4,7 +4,35 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <new>
+#include <poll.h>
+#include <sys/inotify.h>
 #include <unistd.h>
+
+namespace
+{
+// The writer never reopens the video. Watch the original inode, not a path
+// that might have been replaced. Any outside open (even read-only), loss of
+// the watch, or unavailable kernel support calls for a full check on close.
+int watchVideo(int fd)
+{
+    const int events = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (events >= 0)
+    {
+        char path[48];
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        if (inotify_add_watch(events, path, IN_OPEN | IN_CLOSE_WRITE | IN_MOVE_SELF | IN_DELETE_SELF) >= 0)
+            return events;
+        close(events);
+    }
+    return -1;
+}
+
+bool noOtherAccess(int watch)
+{
+    pollfd event{watch, POLLIN, 0};
+    return watch >= 0 && poll(&event, 1, 0) == 0;
+}
+}
 
 // Bind the muxer to the original O_EXCL descriptor. Opening the pathname a
 // second time could truncate a different file if the host just replaced it.
@@ -95,6 +123,8 @@ bool RecordingFile::open(const CaptureTarget &base, EncodedFrame first, const ti
         return false;
     }
 
+    accessWatch = watchVideo(sink.fd);
+    streamCrc = 0;
     AVStream *stream = nullptr;
     if (avformat_alloc_output_context2(&output, nullptr, "mjpeg", videoName.c_str()) >= 0 && output)
         stream = avformat_new_stream(output, nullptr);
@@ -182,8 +212,8 @@ bool RecordingFile::write(const EncodedFrame &frame, const timeline::Moment &mom
     // A successful muxer call can still leave a buffered filesystem error.
     avio_flush(output->pb);
     const int64_t position = avio_tell(output->pb);
-    // The raw MJPEG muxer stores packet bytes unchanged. Check just this
-    // packet in the page cache instead of rereading a long clip on stop.
+    // The raw MJPEG muxer stores packet bytes unchanged. Verify this append
+    // immediately, and retain a rolling CRC for a possible check at close.
     const auto accepted = sink.accepted - completeBytes;
     MediaIdentity current;
     if (accepted < 0 || accepted > packet->size || !current.remember(sink.fd, sink.accepted) ||
@@ -204,6 +234,7 @@ bool RecordingFile::write(const EncodedFrame &frame, const timeline::Moment &mom
             video.remember(sink.fd, completeBytes);
         return false;
     }
+    streamCrc = timeline::checksum(packet->data, packet->size, streamCrc);
     completeBytes = position;
     space.availableBytes -= accepted;
     if (log.active() && !log.append(moment, packet->data, packet->size, space.availableBytes))
@@ -272,10 +303,16 @@ bool RecordingFile::closeFile(const AVPacket *rollback)
         }
         else if (!syncStorage(sink.fd, failure) || packetFailed || !completeBytes)
             ok = false;
-        else if (video.file.st_size != completeBytes || !video.matchesDescriptor(sink.fd) || !coverMatches())
+        else if (video.file.st_size != completeBytes || !video.matchesDescriptor(sink.fd) || !coverMatches() ||
+                 (!noOtherAccess(accessWatch) && !timeline::verifyChecksum(sink.fd, completeBytes, streamCrc)))
         {
             failure = StorageError::Changed;
             ok = false;
+        }
+        if (accessWatch >= 0)
+        {
+            ::close(accessWatch);
+            accessWatch = -1;
         }
         if (::close(sink.fd) != 0)
         {
@@ -293,8 +330,8 @@ bool RecordingFile::closeFile(const AVPacket *rollback)
             else if (!log.finish())
                 timelineFailed = true;
         }
-        if (!rollback && ok && (!target.current() || !companionsAbsent() ||
-                               !video.matches(dir, videoName) || !cover.matches(dir, coverName)))
+        if (!rollback && ok && (!companionsAbsent() || !video.matches(dir, videoName) ||
+                               !cover.matches(dir, coverName) || !target.current()))
         {
             failure = StorageError::Changed;
             ok = false;

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <new>
 #include <sys/stat.h>
+#include <sys/inotify.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -62,6 +63,33 @@ static bool isLog(int fd)
            path.st_ino == actual.st_ino && path.st_dev == actual.st_dev;
 }
 
+static thread_local bool noWatch;
+extern "C" int inotify_init1(int flags) noexcept(noexcept(::inotify_init1(flags)))
+{
+    if (noWatch)
+    {
+        errno = ENOSYS;
+        return -1;
+    }
+    return static_cast<int>(syscall(SYS_inotify_init1, flags));
+}
+
+// Simulate an external write between our append and its post-write fstat.
+// A check of the appended bytes alone misses edits to previous frames.
+static thread_local const char *editPath;
+static thread_local off_t editOffset;
+static void editEarlierBytes(int fd, size_t appended)
+{
+    struct stat path, actual;
+    if (stat(editPath, &path) || fstat(fd, &actual) ||
+        path.st_dev != actual.st_dev || path.st_ino != actual.st_ino ||
+        actual.st_size - off_t(appended) <= editOffset + 4)
+        return;
+    const int host = open(editPath, O_WRONLY);
+    assert(host >= 0 && pwrite(host, "EDIT", 4, editOffset) == 4 && close(host) == 0);
+    editPath = nullptr;
+}
+
 extern "C" ssize_t write(int fd, const void *data, size_t bytes)
 {
     if (shortTimelineWrite && isLog(fd))
@@ -75,7 +103,10 @@ extern "C" ssize_t write(int fd, const void *data, size_t bytes)
             return -1;
         }
     }
-    return syscall(SYS_write, fd, data, bytes);
+    const auto n = syscall(SYS_write, fd, data, bytes);
+    if (editPath && n > 0)
+        editEarlierBytes(fd, n);
+    return n;
 }
 
 // Pause the actual first cover flush, without replacing the production writer.
@@ -541,6 +572,52 @@ static void timelineRecording()
     puts("PASS recorded frame timestamps, session, future sample, freeze, stale and checked CSV playback");
 }
 
+static void concurrentAppend()
+{
+    const unsigned bytes = makeInput(false);
+    std::atomic<bool> stop{false};
+    VideoCodec codec(stop);
+    assert(codec.open("in.mjpeg") && codec.readFrame());
+    auto packet = codec.referenceFrame(false);
+    for (int unavailable = 0; unavailable <= 1; ++unavailable)
+    {
+        noWatch = unavailable;
+        RecordingFile video;
+        assert(video.open("foreign", codec.referenceFrame(true)));
+        assert(video.write(packet));
+        editOffset = bytes + 5;
+        editPath = "foreign.mjpeg";
+        assert(video.write(packet) && !editPath);
+        assert(!video.finish() && video.error() == StorageError::Changed);
+        assert(contents("foreign.mjpeg").substr(editOffset, 4) == "EDIT");
+        assert(unlink("foreign.mjpeg") == 0 && unlink("foreign.jpeg") == 0);
+
+        // An extra reader triggers validation but cannot damage a sound clip.
+        assert(video.open("foreign", codec.referenceFrame(true)));
+        assert(contents("foreign.mjpeg").size() == bytes);
+        for (int n = 0; n < 20; ++n)
+            assert(video.write(packet));
+        assert(video.finish() && !video.takeTimelineError());
+        assert(unlink("foreign.mjpeg") == 0 && unlink("foreign.jpeg") == 0);
+    }
+    noWatch = false;
+    RecordingFile video;
+    timeline::Moment moment{1010, 5, reading(5, 1, 1000)};
+    assert(video.open("foreign", codec.referenceFrame(true), moment));
+    editOffset = 0;
+    editPath = "foreign.t.csv";
+    for (int n = 1; n < 200; ++n)
+    {
+        moment.receivedMs += 40;
+        assert(video.write(packet, moment));
+    }
+    assert(!editPath && video.finish() && video.takeTimelineError() && !video.takeTimelineError());
+    assert(contents("foreign.t.csv").substr(0, 4) == "EDIT");
+    assert(contents("foreign.mjpeg").size() == bytes * 200);
+    assert(unlink("foreign.mjpeg") == 0 && unlink("foreign.jpeg") == 0 && unlink("foreign.t.csv") == 0);
+    puts("PASS simultaneous edits to older MJPEG and CSV bytes, read-only access and no inotify");
+}
+
 static void timelineFailures()
 {
     const unsigned bytes = makeInput(false);
@@ -632,6 +709,7 @@ int main()
     admissionAndRestart();
     timelineRecording();
     timelineFailures();
+    concurrentAppend();
     assert(unlink("in.mjpeg") == 0 && unlink("seed.jpeg") == 0);
     assert(chdir("/") == 0 && rmdir(dir) == 0);
     return 0;
