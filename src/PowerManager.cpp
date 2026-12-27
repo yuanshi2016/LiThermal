@@ -1,3 +1,6 @@
+#include <atomic>
+#include <thread>
+#include <cstdlib>
 // C library headers
 #include <stdio.h>
 #include <string.h>
@@ -10,7 +13,7 @@
 #include <unistd.h>  // write(), read(), close()
 #include <sys/select.h>
 
-static int serial_fd = 0;
+static int serial_fd = -1;
 int serialSetup()
 {
     int serial_port;
@@ -32,6 +35,7 @@ int serialSetup()
     if (tcgetattr(serial_port, &tty) != 0)
     {
         printf("Error %i from tcgetattr: %s\n", errno, strerror(errno));
+        close(serial_port);
         return -1;
     }
     tty.c_iflag &= ~(IGNBRK | BRKINT | ICRNL |
@@ -67,6 +71,7 @@ int serialSetup()
     if (tcsetattr(serial_port, TCSAFLUSH, &tty) != 0)
     {
         printf("Error %i from tcsetattr: %s\n", errno, strerror(errno));
+        close(serial_port);
         return -1;
     }
     tcflush(serial_port, TCIOFLUSH); // Flush serial buffer
@@ -77,7 +82,7 @@ static int serialWrite(int fd, uint8_t command)
 {
     int len;
     len = write(fd, &command, 1);
-    if (len < 0)
+    if (len != 1)
         return 0;
     return 1;
 }
@@ -89,72 +94,70 @@ static int serialWrite(int fd, uint8_t command)
 #define SERIAL_CMD_USBMODE_DIRECT 0x13
 #define SERIAL_CMD_IS_CHARGING 0x59
 
-int16_t PowerManager_getBatteryVoltage()
+// Only the battery worker touches the UART until the shutdown join.
+static std::thread batteryWorker;
+static std::atomic<bool> watch{false}, stopping{false}, charging{false};
+static std::atomic<int16_t> voltage{-1};
+
+static bool query(uint8_t command, uint8_t *reply, size_t length)
 {
-    char buf[2];
-    int len = -1;
-    int16_t result = 0;
-    serialWrite(serial_fd, SERIAL_CMD_READ_ADC);
-    tcflush(serial_fd, TCIOFLUSH); // Flush serial buffer
-    /*author: https://stackoverflow.com/a/2918709 */
-    fd_set set;
-    struct timeval timeout;
-    FD_ZERO(&set);           /* clear the set */
-    FD_SET(serial_fd, &set); /* add our file descriptor to the set */
-    timeout.tv_sec = 0;
-    timeout.tv_usec = 100000;
-
-    int select_result = select(serial_fd + 1, &set, NULL, NULL, &timeout);
-    if (select_result == -1)
-        return -1; /* an error accured */
-    else if (select_result == 0)
-        return -1; /* a timeout occured */
-    else
-        len = read(serial_fd, buf, 2);
-
-    if (len < 0)
-        return -1;
-    result = buf[0];
-    result <<= 8;
-    result |= buf[1];
-    return result;
+    tcflush(serial_fd, TCIFLUSH);
+    if (!serialWrite(serial_fd, command))
+        return false;
+    struct timeval timeout = {0, 100000};
+    while (length)
+    {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(serial_fd, &set);
+        if (select(serial_fd + 1, &set, nullptr, nullptr, &timeout) <= 0)
+            return false;
+        ssize_t n = read(serial_fd, reply, length);
+        if (n <= 0)
+            return false;
+        reply += n;
+        length -= n;
+    }
+    return true;
 }
 
-bool PowerManager_isCharging()
-{
-    char buf = 0;
-    serialWrite(serial_fd, SERIAL_CMD_IS_CHARGING);
-    // tcflush(serial_fd, TCIOFLUSH); // Flush serial buffer
-    /*author: https://stackoverflow.com/a/2918709 */
-    fd_set set;
-    struct timeval timeout;
-    FD_ZERO(&set);           /* clear the set */
-    FD_SET(serial_fd, &set); /* add our file descriptor to the set */
-    timeout.tv_sec = 0;
-    timeout.tv_usec = 100000;
-
-    int select_result = select(serial_fd + 1, &set, NULL, NULL, &timeout);
-    if (select_result == -1)
-        return false; /* an error accured */
-    else if (select_result == 0)
-        return false; /* a timeout occured */
-    else
-        read(serial_fd, &buf, 1);
-
-    return (buf == 1);
-}
+void PowerManager_watchBattery(bool enabled) { watch = enabled; }
+int16_t PowerManager_getBatteryVoltage() { return voltage.load(); }
+bool PowerManager_isCharging() { return charging.load(); }
 
 void PowerManager_init()
 {
     serial_fd = serialSetup();
+    if (serial_fd < 0)
+        return;
+    batteryWorker = std::thread([] {
+        while (!stopping)
+        {
+            if (watch)
+            {
+                uint8_t data[2];
+                if (query(SERIAL_CMD_READ_ADC, data, 2))
+                    voltage = (data[0] << 8) | data[1];
+                if (query(SERIAL_CMD_IS_CHARGING, data, 1) && data[0] <= 1)
+                    charging = data[0] == 1;
+            }
+            for (int i = 0; i < 10 && !stopping; ++i)
+                usleep(50000);
+        }
+    });
 }
 
-#include <signal.h>
+void PowerManager_stop()
+{
+    stopping = true;
+    if (batteryWorker.joinable())
+        batteryWorker.join();
+}
+
 void PowerManager_powerOff()
 {
-    if (serial_fd <= 0)
-        return;
-    serialWrite(serial_fd, SERIAL_CMD_POWEROFF);
+    if (serial_fd >= 0 && !serialWrite(serial_fd, SERIAL_CMD_POWEROFF))
+        perror("poweroff UART");
     system("echo 1 > /tmp/poweroff");
     system("poweroff");
     // stop here

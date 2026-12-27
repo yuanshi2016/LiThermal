@@ -28,9 +28,7 @@ void waitboot_scr_load(lv_obj_t *parent)
     lv_obj_del_delayed(ui_Image1, 500);
     if (cameraUtils.checkCameraConnection() == true)
     {
-        cameraUtils.setCameraIP();
-        videoPlayer.init();
-        videoPlayer.connect();
+        videoPlayer.start(VIDEO_STREAM_URL);
         return;
     }
 
@@ -98,7 +96,6 @@ void waitboot_scr_load(lv_obj_t *parent)
                 {
                     current_stage = STAGE_WAIT_HTTP;
                     current_bar_pos = STAGE_LOAD_HTTP_PCT_START;
-                    cameraUtils.setCameraIP();
                     lv_bar_set_value(bar_boot, current_bar_pos, LV_ANIM_ON);
                     next_anim_json = lottie_stage1_to_2_json;
                     lv_rlottie_set_play_mode(rlottie_boot, (lv_rlottie_ctrl_t)(LV_RLOTTIE_CTRL_PLAY));
@@ -118,8 +115,7 @@ void waitboot_scr_load(lv_obj_t *parent)
                     current_bar_pos += STAGE_LOAD_HTTP_PCT_STEP;
                 else
                 {
-                    videoPlayer.init();
-                    videoPlayer.connect();
+                    videoPlayer.start(VIDEO_STREAM_URL);
                     current_stage = STAGE_FIN;
                 }
                 lv_bar_set_value(bar_boot, current_bar_pos, LV_ANIM_ON);

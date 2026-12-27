@@ -3,9 +3,8 @@
 namespace HAL
 {
     extern bool key_pressed[3];
-    extern time_t key_pressed_start_time[3]; // 注意不包括Enter
     extern bool key_press_event[4];          //  包括Enter
-    void init();
+    bool init();
     void lv_loop();
 } // namespace HAL
 

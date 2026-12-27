@@ -147,5 +147,5 @@ void menu_basic_show()
 void menu_basic_hide()
 {
     mycardMenuBasic.del();
-    settings_save();
+    cameraWorker.requestSettingsSave(globalSettings);
 }

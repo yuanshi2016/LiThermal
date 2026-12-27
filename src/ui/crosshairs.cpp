@@ -10,7 +10,9 @@ lv_obj_t *crosshairs_label_min = NULL;
 extern "C" const lv_img_dsc_t crosshairs;
 void ui_crosshairs_updateVisibility()
 {
-    if (globalSettings.use4117Cursors) {
+    if (globalSettings.use4117Cursors || uiTemperature.state != TemperatureState::Valid ||
+        (current_mode != MODE_MAINPAGE && current_mode != MODE_CAMERA_SETTINGS))
+    {
         lv_obj_add_flag(crosshairs_max_obj, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(crosshairs_min_obj, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -59,57 +61,36 @@ static void crosshair_anim_move(lv_obj_t *obj, lv_coord_t x, lv_coord_t y)
         lv_anim_start(&a);
     }
 }
-static bool hidden_by_view = false;
 void ui_crosshairs_updatePos()
 {
-    float x, y;
-    char buffer[16];
-    if (globalSettings.use4117Cursors)
+    static uint32_t sequence = 0;
+    static bool visible = false;
+    const bool valid = !globalSettings.use4117Cursors &&
+                       uiTemperature.state == TemperatureState::Valid &&
+                       (current_mode == MODE_MAINPAGE || current_mode == MODE_CAMERA_SETTINGS);
+    if (valid != visible)
     {
+        ui_crosshairs_updateVisibility();
+        visible = valid;
+        sequence = 0;
+    }
+    if (!valid || sequence == uiTemperature.sequence)
         return;
-    }
-    if (hidden_by_view == true)
-    {
-        if (current_mode == MODE_MAINPAGE || current_mode == MODE_CAMERA_SETTINGS)
-        {
-            hidden_by_view = false;
-            ui_crosshairs_updateVisibility();
-        }
-        else
-        {
-            return;
-        }
-    }
-    if (hidden_by_view == false && current_mode != MODE_MAINPAGE && current_mode != MODE_CAMERA_SETTINGS)
-    {
-        hidden_by_view = true;
-        lv_obj_add_flag(crosshairs_max_obj, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(crosshairs_min_obj, LV_OBJ_FLAG_HIDDEN);
-    }
+    sequence = uiTemperature.sequence;
+    auto draw = [](lv_obj_t *obj, lv_obj_t *label, float x, float y, float value) {
+        char text[16];
+        snprintf(text, sizeof(text), "%.1f", value);
+        lv_label_set_text(label, text);
+        crosshair_anim_move(obj, lroundf(x * (PreviewWidth - 1)) - 7,
+                            lroundf(y * (PreviewHeight - 1)) - 7);
+    };
+    const auto &v = uiTemperature.value;
     if (globalSettings.enableMaxValueDisplay)
-    {
-        x = cameraUtils.lastResult.MaxTemperaturePoint.positionX;
-        x = x * 320;
-        y = cameraUtils.lastResult.MaxTemperaturePoint.positionY;
-        y = y * 240;
-        x -= 7;
-        y -= 7;
-        crosshair_anim_move(crosshairs_max_obj, x, y);
-        sprintf(buffer, "%.1f", cameraUtils.lastResult.maxTemperature);
-        lv_label_set_text(crosshairs_label_max, buffer);
-    }
+        draw(crosshairs_max_obj, crosshairs_label_max, v.MaxTemperaturePoint.positionX,
+             v.MaxTemperaturePoint.positionY, v.maxTemperature);
     if (globalSettings.enableMinValueDisplay)
-    {
-        x = cameraUtils.lastResult.MinTemperaturePoint.positionX;
-        x = x * 320;
-        y = cameraUtils.lastResult.MinTemperaturePoint.positionY;
-        y = y * 240;
-        x -= 7;
-        y -= 7;
-        crosshair_anim_move(crosshairs_min_obj, x, y);
-        sprintf(buffer, "%.1f", cameraUtils.lastResult.minTemperature);
-        lv_label_set_text(crosshairs_label_min, buffer);
-    }
+        draw(crosshairs_min_obj, crosshairs_label_min, v.MinTemperaturePoint.positionX,
+             v.MinTemperaturePoint.positionY, v.minTemperature);
 }
 
 void ui_crosshairs_create()

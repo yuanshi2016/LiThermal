@@ -60,34 +60,18 @@ static void Backlight_setCurrent_internal(int new_backlight)
     ioctl(backlight_fd, DISP_LCD_SET_BRIGHTNESS, args);
 }
 
-#include "pthread.h"
-
-pthread_t thread_backlight;
-
-// 背光UI
 void ui_brightnessSlider_create();
 void ui_brightnessSlider_loop(int current_brightness);
-void *thread_backlight_func(void *param)
+
+static void refreshBacklight(lv_timer_t *)
 {
-    (void)param; // unused
-    LOCKLV();
-    ui_brightnessSlider_create();
-    UNLOCKLV();
-    while (1)
+    int target = static_cast<int>(globalSettings.brightness);
+    if (target != current_backlight)
     {
-        if (current_backlight > globalSettings.brightness)
-        {
-            current_backlight -= 1;
-            Backlight_setCurrent_internal(current_backlight);
-        }
-        else if (current_backlight < globalSettings.brightness)
-        {
-            current_backlight += 1;
-            Backlight_setCurrent_internal(current_backlight);
-        }
-        ui_brightnessSlider_loop(current_backlight);
-        usleep(15000); // 15 ms
+        current_backlight += target > current_backlight ? 1 : -1;
+        Backlight_setCurrent_internal(current_backlight);
     }
+    ui_brightnessSlider_loop(current_backlight);
 }
 
 void Backlight_set(int new_backlight)
@@ -124,6 +108,7 @@ void Backlight_init()
         return;
     }
     current_backlight = Backlight_getCurrent_internal();
-    pthread_create(&thread_backlight, NULL, thread_backlight_func, NULL);
+    ui_brightnessSlider_create();
+    lv_timer_create(refreshBacklight, 15, nullptr);
     printf("brightness init finished\n");
 }

@@ -58,15 +58,11 @@ void ui_brightnessSlider_loop(int current_brightness)
         if (expanded == false)
         {
             expanded = true;
-            LOCKLV();
             lv_anim_move(ui_brightnessSlider, UI_BRIGHTNESSBAR_X_SHOW, UI_BRIGHTNESSBAR_Y);
             lv_anim_size(ui_brightnessSlider, 40, UI_BRIGHTNESSBAR_HEIGHT_SHOW);
-            UNLOCKLV();
         }
         last_tick = time(NULL);
-        LOCKLV();
         lv_bar_set_value(ui_brightnessSlider, current_brightness, LV_ANIM_OFF);
-        UNLOCKLV();
         last_brightness = current_brightness;
     }
     else
@@ -76,10 +72,8 @@ void ui_brightnessSlider_loop(int current_brightness)
             if (time(NULL) - last_tick >= BRIGHTNESSBAR_AUTO_HIDE_TIME)
             {
                 expanded = false;
-                LOCKLV();
                 lv_anim_move(ui_brightnessSlider, UI_BRIGHTNESSBAR_X_HIDE, UI_BRIGHTNESSBAR_Y);
                 lv_anim_size(ui_brightnessSlider, 40, UI_BRIGHTNESSBAR_HEIGHT_HIDE);
-                UNLOCKLV();
             }
         }
     }

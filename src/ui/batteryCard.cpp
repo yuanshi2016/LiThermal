@@ -40,15 +40,14 @@ void battery_card_check()
 {
     static int cnt = 0;
     static bool last_charging = false;
+    PowerManager_watchBattery(current_mode == MODE_MAINMENU);
     if (current_mode == MODE_MAINMENU)
     {
         if (expanded == false)
         {
             expanded = true;
-            LOCKLV();
             battery_card_create();
             card_Battery.move(BATTERY_CARD_X, BATTERY_CARD_SHOW_Y);
-            UNLOCKLV();
             cnt = 20;
         }
         ++cnt;
@@ -57,9 +56,7 @@ void battery_card_check()
             int16_t voltage = PowerManager_getBatteryVoltage();
             if (voltage > 0)
             {
-                LOCKLV();
                 lv_label_set_text_fmt(lv_obj_get_child(card_Battery.obj, 0), "%d.%02dV", voltage / 1000, voltage % 1000 / 10);
-                UNLOCKLV();
             }
             bool charging = PowerManager_isCharging();
             if (charging != last_charging)
@@ -67,17 +64,13 @@ void battery_card_check()
                 last_charging = charging;
                 if (charging)
                 {
-                    LOCKLV();
                     card_Battery.size(BATTERY_CARD_WIDTH_CHARGING, BATTERY_CARD_HEIGHT);
                     lv_obj_fade_in(img_bolt, 500, 0);
-                    UNLOCKLV();
                 }
                 else
                 {
-                    LOCKLV();
                     card_Battery.size(BATTERY_CARD_WIDTH, BATTERY_CARD_HEIGHT);
                     lv_obj_fade_out(img_bolt, 300, 0);
-                    UNLOCKLV();
                 }
             }
             cnt = 0;
@@ -88,9 +81,7 @@ void battery_card_check()
         if (expanded)
         {
             expanded = false;
-            LOCKLV();
             card_Battery.move(BATTERY_CARD_X, BATTERY_CARD_HIDE_Y);
-            UNLOCKLV();
         }
     }
 }

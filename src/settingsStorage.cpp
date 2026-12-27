@@ -27,28 +27,34 @@ void settings_load()
     {
         printf("[Warning] No settings file\n");
         settings_default();
-        settings_save();
+        settings_write(globalSettings);
         return;
     }
     memset(&globalSettings, 0, sizeof(globalSettings));
-    fread(&globalSettings, sizeof(globalSettings), 1, fp);
+    bool complete = fread(&globalSettings, sizeof(globalSettings), 1, fp) == 1;
     fclose(fp);
-    if (globalSettings.__tail != SETTINGS_TAIL || globalSettings.__head != SETTINGS_HEAD)
+    if (!complete || globalSettings.__tail != SETTINGS_TAIL || globalSettings.__head != SETTINGS_HEAD ||
+        globalSettings.graphPos >= 4 || globalSettings.graphRefreshInterval >= 7 ||
+        globalSettings.brightness > 255 || globalSettings.colorPalette >= IR_COLOR_PALETTE_MAX)
     {
         printf("[Warning] Corrupted settings storage\n");
         settings_default();
-        settings_save();
+        settings_write(globalSettings);
     }
 }
 
-void settings_save()
+bool settings_write(const settingsStorage_t &settings)
 {
-    FILE *fp = fopen(SETTINGS_PATH, "wb");
-    if (fp == NULL)
-    {
-        printf("[Error] Unable to save settings\n");
-        return;
-    }
-    fwrite(&globalSettings, sizeof(globalSettings), 1, fp);
-    fclose(fp);
+    const char *tmp = SETTINGS_PATH ".tmp";
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp)
+        return false;
+    bool ok = fwrite(&settings, sizeof(settings), 1, fp) == 1 &&
+              fflush(fp) == 0 && fsync(fileno(fp)) == 0;
+    if (fclose(fp) != 0)
+        ok = false;
+    if (ok && rename(tmp, SETTINGS_PATH) == 0)
+        return true;
+    unlink(tmp);
+    return false;
 }

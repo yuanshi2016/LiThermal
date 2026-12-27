@@ -21,6 +21,7 @@
 #include "videoCodec.h"
 #include "animations.h"
 #include "cameraUtils.h"
+#include "cameraWorker.h"
 #include "utils/filenameAllocator.h"
 #include "ui.h"
 #include "settingsStorage.h"                // 设置存储
@@ -37,12 +38,8 @@ extern "C"
 }
 #endif
 // 全局变量
-extern pthread_mutex_t lv_mutex;
-extern bool global_poweroff_request; // main.cpp
-
-// lvgl互斥锁
-#define LOCKLV() pthread_mutex_lock(&lv_mutex)
-#define UNLOCKLV() pthread_mutex_unlock(&lv_mutex)
+extern bool global_poweroff_request;
+extern TemperatureSample uiTemperature; // Only the LVGL thread reads or writes this copy.
 
 // 等待动画
 void waitboot_scr_load(lv_obj_t *parent);
@@ -51,6 +48,8 @@ void waitboot_scr_load(lv_obj_t *parent);
 int16_t PowerManager_getBatteryVoltage();
 bool PowerManager_isCharging();
 void PowerManager_init();
+void PowerManager_stop();
+void PowerManager_watchBattery(bool enable);
 void PowerManager_powerOff();
 
 // 背光模块

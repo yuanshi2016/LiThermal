@@ -167,27 +167,21 @@ void refresh_menu_key()
             case MODE_MAINPAGE:
                 expanded = true;
                 close_for_opening_submenu = false;
-                LOCKLV();
                 card_menuPage_create();
                 lv_anim_size(card_menuPage.obj, MENU_BUTTON_2_BOX_WIDHT, MENU_BUTTON_2_BOX_HEIGHT, 500, 0);
                 lv_anim_move(card_menuPage.obj, 0, MENU_BUTTON_2_BOX_Y_SHOW, 500, 0);
                 current_mode = MODE_MAINMENU;
-                UNLOCKLV();
                 break;
             case MODE_GALLERY:
             case MODE_GALLERY_MENU:
                 menu_gallery_loop(true);            // 在这里处理事件
                 break;
             case MODE_CAMERA_SETTINGS:
-                LOCKLV();
                 menu_basic_hide();
-                UNLOCKLV();
                 current_mode = MODE_MAINPAGE;
                 break;
             case MODE_SYSTEM_SETTINGS:
-                LOCKLV();
                 menu_system_hide();
-                UNLOCKLV();
                 current_mode = MODE_MAINPAGE;
                 break;
             default:
@@ -201,10 +195,8 @@ void refresh_menu_key()
                 if (lv_obj_get_width(card_menuPage.obj) == 0)
                 {
                     // 已收起，删除widget
-                    LOCKLV();
                     lv_obj_del_delayed(card_menuPage.obj, 500);
                     card_menuPage.obj = NULL;
-                    UNLOCKLV();
                 }
             }
         }
@@ -222,20 +214,22 @@ void refresh_menu_key()
                 switch (selected_menu_number)
                 {
                 case 0:
+                    if (camera_media_busy())
+                    {
+                        camera_notice("Finish capture first");
+                        current_mode = MODE_MAINPAGE;
+                        break;
+                    }
                     current_mode = MODE_GALLERY;
-                    menu_gallery_show();        // 这里不需要锁定UI线程
+                    menu_gallery_show();
                     break;
                 case 1:
                     current_mode = MODE_CAMERA_SETTINGS;
-                    LOCKLV();
                     menu_basic_show();
-                    UNLOCKLV();
                     break;
                 case 2:
                     current_mode = MODE_SYSTEM_SETTINGS;
-                    LOCKLV();
                     menu_system_show();
-                    UNLOCKLV();
                     break;
                 default:
                     current_mode = MODE_MAINPAGE;
@@ -246,10 +240,8 @@ void refresh_menu_key()
             close_for_opening_submenu = false;
             HAL::key_press_event[1] = false;
             expanded = false;
-            LOCKLV();
             lv_anim_size(card_menuPage.obj, 0, 0, 500, 0);
             lv_anim_move(card_menuPage.obj, -50, 0, 500, 0);
-            UNLOCKLV();
         }
     }
 }

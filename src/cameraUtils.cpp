@@ -4,89 +4,40 @@
 httplib::Client cli(CAMERA_HOST_URL);
 CameraUtils cameraUtils;
 
-#define IF_CHECK_FILENAME "/proc/net/dev"
-#define IF_CHECK_NAME "usb0"
-#define IF_CHECK_MAX_SIZE 2048
+#include "cJSON.h"
+#include "utils/mediaFile.h"
+#include <net/if.h>
+#include <unistd.h>
 
 bool CameraUtils::checkCameraConnection()
 {
-    static char if_check_buffer[IF_CHECK_MAX_SIZE];
-    FILE *f = fopen(IF_CHECK_FILENAME, "r");
-    if (f == NULL)
-        return false;
-    fread(if_check_buffer, IF_CHECK_MAX_SIZE, 1, f);
-    fclose(f);
-    if (strstr(if_check_buffer, IF_CHECK_NAME) != NULL)
-    {
-        return true;
-    }
-    return false;
+    return if_nametoindex("usb0") != 0;
 }
 
-void CameraUtils::setCameraIP()
+bool CameraUtils::setCameraIP()
 {
-    system("ifconfig usb0 up");
-    system("ifconfig usb0 192.168.64.32");
+    return system("ifconfig usb0 192.168.64.32 up") == 0;
 }
 
 void CameraUtils::initHTTPClient()
 {
     cli.set_basic_auth("admin", "Ab123456");
+    cli.set_connection_timeout(0, 500000);
+    cli.set_read_timeout(1, 0);
+    cli.set_write_timeout(1, 0);
 }
-#include <cJSON.h>
-void CameraUtils::getTemperature()
-{
-    auto res = cli.Get("/ISAPI/Thermal/channels/1/thermometry/1/rulesTemperatureInfo?format=json");
-    if (res && res->status == 200)
-    {
-        /*
-         {
-        "ThermometryRulesTemperatureInfoList":  {
-                "ThermometryRulesTemperatureInfo":      [{
-                                "maxTemperature":       28.7,
-                                "minTemperature":       27.7,
-                                "averageTemperature":   28.3,
-                                "MaxTemperaturePoint":  {
-                                        "positionX":    1.000,
-                                        "positionY":    0.983
-                                },
-                                "MinTemperaturePoint":  {
-                                        "positionX":    0.918,
-                                        "positionY":    0.008
-                                },
-                                "isFreezedata": false
-                        }]
-        }
-}
-         */
 
-        cJSON *root = cJSON_Parse(res->body.c_str());
-        cJSON *ThermometryRulesTemperatureInfoList = cJSON_GetObjectItem(root, "ThermometryRulesTemperatureInfoList");
-        cJSON *ThermometryRulesTemperatureInfo = cJSON_GetObjectItem(ThermometryRulesTemperatureInfoList, "ThermometryRulesTemperatureInfo");
-        cJSON *pack = cJSON_GetArrayItem(ThermometryRulesTemperatureInfo, 0);
-        cJSON *maxTemperature = cJSON_GetObjectItem(pack, "maxTemperature");
-        cJSON *minTemperature = cJSON_GetObjectItem(pack, "minTemperature");
-        cJSON *averageTemperature = cJSON_GetObjectItem(pack, "averageTemperature");
-        cJSON *MaxTemperaturePoint = cJSON_GetObjectItem(pack, "MaxTemperaturePoint");
-        cJSON *MinTemperaturePoint = cJSON_GetObjectItem(pack, "MinTemperaturePoint");
-        cJSON *positionX = cJSON_GetObjectItem(MaxTemperaturePoint, "positionX");
-        cJSON *positionY = cJSON_GetObjectItem(MaxTemperaturePoint, "positionY");
-        cJSON *positionX2 = cJSON_GetObjectItem(MinTemperaturePoint, "positionX");
-        cJSON *positionY2 = cJSON_GetObjectItem(MinTemperaturePoint, "positionY");
-        lastResult.maxTemperature = maxTemperature->valuedouble;
-        lastResult.minTemperature = minTemperature->valuedouble;
-        lastResult.averageTemperature = averageTemperature->valuedouble;
-        lastResult.MaxTemperaturePoint.positionX = positionX->valuedouble;
-        lastResult.MaxTemperaturePoint.positionY = positionY->valuedouble;
-        lastResult.MinTemperaturePoint.positionX = positionX2->valuedouble;
-        lastResult.MinTemperaturePoint.positionY = positionY2->valuedouble;
-        lastResult.isFreezedata = cJSON_GetObjectItem(pack, "isFreezedata")->valueint;
-        cJSON_Delete(root);
-    }
-    else
-    {
-        printf("Failed to get temperature\n");
-    }
+TemperatureSample CameraUtils::getTemperature()
+{
+    const uint64_t start = monotonicMs();
+    auto res = cli.Get("/ISAPI/Thermal/channels/1/thermometry/1/rulesTemperatureInfo?format=json");
+    if (!res || res->status != 200 || res->body.size() > 65536)
+        return {};
+    auto sample = parseTemperature(res->body);
+    sample.receivedMs = monotonicMs();
+    if (sample.receivedMs - start >= 500)
+        return {};
+    return sample;
 }
 
 const char *color_palette[] = {
@@ -107,14 +58,15 @@ const char *color_palette[] = {
     "DeepBlue",
 };
 
-void CameraUtils::setColorPalette(int palette)
+bool CameraUtils::setColorPalette(int palette)
 {
     std::string data = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Palettes><mode>";
     if (palette < 0 || palette >= IR_COLOR_PALETTE_MAX)
         palette = IR_COLOR_PALETTE_DEFAULT;
     data += color_palette[palette];
     data += "</mode></Palettes>";
-    cli.Put("/ISAPI/Image/channels/1/Palettes", data, "application/xml");
+    auto res = cli.Put("/ISAPI/Image/channels/1/Palettes", data, "application/xml");
+    return res && res->status == 200;
 }
 
 void CameraUtils::setDigitalNoiceReduce(int mode, int frameLevel, int interFrameLevel)
@@ -158,158 +110,125 @@ void CameraUtils::setDigitalDetailEnhancement(bool en, int level)
     cli.Put("/ISAPI/Image/channels/1/DDE", data, "application/xml");
 }
 
-static std::string extract_boundary(const std::string &contentType)
+// Require complete, length-delimited parts; JPEG/RAW bytes may contain arbitrary text.
+static bool splitCapture(const std::string &type, const std::string &body, std::string (&parts)[3])
 {
-    std::string boundary;
-    size_t pos = contentType.find("boundary=");
-    if (pos != std::string::npos)
+    size_t pos = type.find("boundary=");
+    if (pos == std::string::npos)
+        return false;
+    pos += 9;
+    std::string boundary = type.substr(pos, type.find(';', pos) - pos);
+    boundary.erase(0, boundary.find_first_not_of(" \t"));
+    boundary.erase(boundary.find_last_not_of(" \t") + 1);
+    if (boundary.size() >= 2 && boundary.front() == '"' && boundary.back() == '"')
+        boundary = boundary.substr(1, boundary.size() - 2);
+    if (boundary.empty() || boundary.size() > 128)
+        return false;
+    const std::string delimiter = "--" + boundary;
+    pos = body.find(delimiter);
+    for (auto &part : parts)
     {
-        boundary = contentType.substr(pos + 9);
+        if (pos == std::string::npos)
+            return false;
+        pos += delimiter.size();
+        const size_t end = body.find("\r\n\r\n", pos);
+        if (end == std::string::npos || end - pos > 8192)
+            return false;
+        std::string header = body.substr(pos, end - pos);
+        for (char &c : header)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        size_t field = header.find("content-length:");
+        if (field == std::string::npos)
+            return false;
+        field = header.find_first_not_of(" \t", field + 15);
+        if (field == std::string::npos || !std::isdigit(static_cast<unsigned char>(header[field])))
+            return false;
+        char *tail;
+        unsigned long length = strtoul(header.c_str() + field, &tail, 10);
+        if ((*tail && *tail != '\r' && *tail != ' ') || length == 0 || length > body.size() - end - 4)
+            return false;
+        pos = end + 4;
+        part.assign(body, pos, length);
+        pos += length;
+        if (body.compare(pos, 2, "\r\n") == 0)
+            pos += 2;
+        if (body.compare(pos, delimiter.size(), delimiter) != 0)
+            return false;
     }
-    return boundary;
+    return true;
 }
 
-static std::vector<std::string> split_multipart(const std::string &body, const std::string &boundary)
-{
-    std::vector<std::string> parts;
-    std::string delimiter = "--" + boundary;
-    size_t start = body.find(delimiter);
-    while (start != std::string::npos)
-    {
-        size_t start_length = body.find("Content-Length:", start);
-        size_t end_length = body.find("\r\n", start_length);
-        std::string this_part_length_str = body.substr(start_length + 15, end_length);
-        if (start_length == std::string::npos || end_length == std::string::npos)
-        {
-            break;
-        }
-        size_t this_part_length = std::stoi(this_part_length_str);
-        start = body.find("\r\n\r\n", start) + 4;
-        size_t end = body.find(delimiter, start + this_part_length);
-        if (end != std::string::npos)
-        {
-            parts.push_back(body.substr(start, this_part_length));
-            start = end;
-        }
-        else
-        {
-            break;
-        }
-    }
-    return parts;
-}
-
-float CameraUtils::readJpegWithExtra(const char *save_filename, int result_x, int result_y)
+bool CameraUtils::readJpegWithExtra(const std::string &base)
 {
     auto res = cli.Get("/ISAPI/Thermal/channels/1/thermometry/jpegPicWithAppendData?format=json");
-    if (res && res->status == 200)
-    {
-        // Parse the response headers to get the boundary string
-        std::string contentType = res->get_header_value("Content-Type");
-        std::string boundary = extract_boundary(contentType);
-
-        // Split the response body into parts using the boundary string
-        std::vector<std::string> parts = split_multipart(res->body, boundary);
-        if (parts.size() < 3)
-        {
-            printf("Failed to split multipart response\n");
-            return 0.0f;
-        }
-        if (save_filename != NULL)
-        {
-            std::ofstream file(std::string(save_filename) + ".jpeg");
-            if (file.is_open())
-            {
-                file << parts[1];
-                file.close();
-            }
-            std::ofstream file2(std::string(save_filename) + ".raw");
-            if (file2.is_open())
-            {
-                file2 << parts[2];
-                file2.close();
-            }
-        }
-        lastCenterTemperature = *(float *)((uint8_t *)parts[2].c_str() + ((result_x + result_y * 160) * 4));
-        return lastCenterTemperature;
-    }
-    return 0.0f;
+    std::string parts[3];
+    if (!res || res->status != 200 || base.empty() ||
+        !splitCapture(res->get_header_value("Content-Type"), res->body, parts) ||
+        parts[1].size() < 4 || parts[1].compare(0, 2, "\xff\xd8") != 0 ||
+        parts[2].size() < 160 * 120 * sizeof(float))
+        return false;
+    if (!writeNewFile(base + ".raw", parts[2].data(), parts[2].size()))
+        return false;
+    if (writeNewFile(base + ".jpeg", parts[1].data(), parts[1].size()))
+        return true;
+    unlink((base + ".raw").c_str());
+    return false;
 }
 
-void CameraUtils::setCenterMeasure(bool en)
+bool CameraUtils::setCenterMeasure(bool en)
 {
-    auto res = cli.Get("/ISAPI/Thermal/channels/1/temperatureCorrect?format=json");
-    char data[1024];
-    if (res && res->status == 200)
+    const char *path = "/ISAPI/Thermal/channels/1/temperatureCorrect?format=json";
+    auto res = cli.Get(path);
+    if (!res || res->status != 200)
+        return false;
+    cJSON *root = cJSON_Parse(res->body.c_str());
+    auto *overlay = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "TemperatureCorrect"), "streamOverlay");
+    if (!cJSON_IsBool(overlay))
     {
-        cJSON *root = cJSON_Parse(res->body.c_str());
-        cJSON *TemperatureCorrect = cJSON_GetObjectItem(root, "TemperatureCorrect");
-        cJSON *streamOverlay = cJSON_GetObjectItem(TemperatureCorrect, "streamOverlay");
-        cJSON_SetBoolValue(streamOverlay, en);
-        cJSON_PrintPreallocated(root, data, 1024, cJSON_False);
         cJSON_Delete(root);
-        cli.Put("/ISAPI/Thermal/channels/1/temperatureCorrect?format=json", data, "application/json");
+        return false;
     }
+    cJSON_SetBoolValue(overlay, en);
+    char *data = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!data)
+        return false;
+    auto reply = cli.Put(path, data, "application/json");
+    cJSON_free(data);
+    return reply && reply->status == 200;
 }
 
-void CameraUtils::calibrateManually()
+bool CameraUtils::calibrateManually()
 {
-    cli.Put("/ISAPI/Image/channels/1/ManualShutterCorrect", "", "application/xml");
+    auto res = cli.Put("/ISAPI/Image/channels/1/ManualShutterCorrect", "", "application/xml");
+    return res && res->status == 200;
 }
 
-void CameraUtils::set4117Cursor(bool min, bool max)
+static bool updateFlag(std::string &xml, const std::string &name, bool value)
 {
-    auto res = cli.Get("/ISAPI/Thermal/channels/1/thermometry/basicParam");
-    int len;
-    if (res && res->status == 200) {
-        std::string body = res->body;
-        std::string line;
-        std::string result = "";
-        int last_start = 0;
-        int this_end;
-        int length = body.length();
-        while (1)
-        {
-            this_end = body.find("\n", last_start);
-            if (this_end == std::string::npos){
-                result += body.substr(last_start, length - last_start);
-                break;
-            }
-            line = body.substr(last_start, this_end - last_start);
-            if (line == "") {
-                printf("Warning: Empty line\n");
-                break;
-            }
-            last_start = this_end + 1;
-            if (line.find("displayMax") != std::string::npos)
-            {
-                if (max) {
-                    result += "<displayMaxTemperatureEnabled>true</displayMaxTemperatureEnabled>\n";
-                } else {
-                    result += "<displayMaxTemperatureEnabled>false</displayMaxTemperatureEnabled>\n";
-                }
-            }
-            else if (line.find("displayMin") != std::string::npos)
-            {
-                if (min) {
-                    result += "<displayMinTemperatureEnabled>true</displayMinTemperatureEnabled>\n";
-                } else {
-                    result += "<displayMinTemperatureEnabled>false</displayMinTemperatureEnabled>\n";
-                }
-            }
-            else if (line.find("<enabled>") != std::string::npos)
-            {
-                result += "<enabled>true</enabled>\n";
-            }
-            else if (line.find("<streamOverlay>") != std::string::npos)
-            {
-                result += "<streamOverlay>true</streamOverlay>\n";
-            }
-            else
-            {
-                result += line + "\n";
-            }
-        }
-        cli.Put("/ISAPI/Thermal/channels/1/thermometry/basicParam", result, "application/x-www-form-urlencoded; charset=UTF-8");
-    }
+    auto start = xml.find("<" + name + ">");
+    if (start == std::string::npos)
+        return false;
+    start += name.size() + 2;
+    auto end = xml.find("</" + name + ">", start);
+    if (end == std::string::npos)
+        return false;
+    xml.replace(start, end - start, value ? "true" : "false");
+    return true;
+}
+
+bool CameraUtils::set4117Cursor(bool min, bool max)
+{
+    const char *path = "/ISAPI/Thermal/channels/1/thermometry/basicParam";
+    auto res = cli.Get(path);
+    if (!res || res->status != 200)
+        return false;
+    auto &xml = res->body;
+    if (!updateFlag(xml, "displayMaxTemperatureEnabled", max) ||
+        !updateFlag(xml, "displayMinTemperatureEnabled", min))
+        return false;
+    updateFlag(xml, "enabled", true);
+    updateFlag(xml, "streamOverlay", true);
+    auto reply = cli.Put(path, xml, "application/x-www-form-urlencoded; charset=UTF-8");
+    return reply && reply->status == 200;
 }

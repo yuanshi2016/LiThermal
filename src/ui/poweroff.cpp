@@ -3,8 +3,7 @@
 static void doPoweroff()
 {
     printf("Poweroff!\n");
-    settings_save();
-    global_poweroff_request = true;// 此处通知HAL线程关机，然后返回，在此注册背光渐暗动画。主线程等待动画完全结束（500ms 左右）再启动关机流程
+    global_poweroff_request = true;
 }
 bool poweroff_started = true;
 static MyCard mycardPower;
@@ -15,7 +14,6 @@ static void lv_ui_poweroff()
 {
     if (blackOverlay != NULL)
         return;
-    LOCKLV();
     blackOverlay = lv_obj_create(lv_layer_sys());
     mycardPower.create(lv_layer_sys());
     lv_obj_set_style_border_width(blackOverlay, 0, 0);
@@ -75,7 +73,6 @@ static void lv_ui_poweroff()
                 animation_opa -= 8;
             }
         } }, 25, NULL);
-    UNLOCKLV();
 }
 
 void refresh_poweroff_key()

@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.12)
+project(LiThermalP0 LANGUAGES C CXX)
+enable_testing()
+add_executable(p0_tests p0.cpp ../src/videoCodec.cpp ../src/videoPlayer.cpp
+    ../src/temperature.cpp ../src/cJSON.c ../src/cameraWorker.cpp ../src/utils/mediaFile.cpp)
+target_include_directories(p0_tests PRIVATE ../include)
+target_compile_features(p0_tests PRIVATE cxx_std_14)
+target_compile_options(p0_tests PRIVATE -Werror=return-type -UNDEBUG)
+target_link_libraries(p0_tests PRIVATE avformat avcodec avutil swscale pthread m)
+add_test(NAME p0 COMMAND p0_tests)
+set_tests_properties(p0 PROPERTIES TIMEOUT 45)

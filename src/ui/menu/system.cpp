@@ -126,7 +126,7 @@ static void card_menu_system_construct(lv_obj_t *parent)
     lv_obj_add_event_cb(ui_Switch2, [](lv_event_t *e)
                         { globalSettings.useBlackFlashBang = lv_obj_has_state(e->target, LV_STATE_CHECKED); }, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(ui_Button1, [](lv_event_t *e)
-                        { cameraUtils.calibrateManually(); }, LV_EVENT_CLICKED, NULL);
+                        { cameraWorker.requestCalibration(); }, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(ui_Button6, [](lv_event_t *e)
                         {
         if (factory_reset_cnt == 0)
@@ -134,7 +134,7 @@ static void card_menu_system_construct(lv_obj_t *parent)
             factory_reset_cnt = 4;
             lv_label_set_text(lv_obj_get_child(e->target, 0), "已恢复");
             settings_default();
-            settings_save();
+            cameraWorker.requestSettingsSave(globalSettings);
             lv_obj_clear_state(ui_Checkbox6, LV_STATE_CHECKED);
             lv_obj_clear_state(ui_Checkbox7, LV_STATE_CHECKED);
             lv_obj_clear_state(ui_Switch2, LV_STATE_CHECKED);
@@ -166,5 +166,5 @@ void menu_system_show()
 void menu_system_hide()
 {
     mycardMenuSystem.del(CARD_ANIM_FLY_DOWN);
-    settings_save();
+    cameraWorker.requestSettingsSave(globalSettings);
 }

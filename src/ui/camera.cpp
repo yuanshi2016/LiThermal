@@ -1,123 +1,203 @@
-#include <my_main.h>
-static void flash_bang_effect()
+#include "my_main.h"
+#include "lottie_rec.h"
+
+static_assert(sizeof(lv_color_t) == 4, "The camera preview uses BGRA pixels");
+TemperatureSample uiTemperature;
+static VideoStatus video{};
+static lv_img_dsc_t image{};
+static lv_obj_t *preview, *statusLabel, *noticeLabel, *recDot, *recAnimation;
+static uint64_t noticeUntil;
+
+static lv_obj_t *makeLabel(lv_obj_t *parent, lv_align_t align, int y)
 {
-    LOCKLV();
-    lv_obj_t *mask_camera = lv_obj_create(lv_scr_act());
-    lv_obj_set_size(mask_camera, 320, 240);
-    lv_obj_set_style_border_width(mask_camera, 0, 0);
-    if (globalSettings.useBlackFlashBang == false)
-        lv_obj_set_style_bg_color(mask_camera, lv_color_white(), 0);
-    else
-        lv_obj_set_style_bg_color(mask_camera, lv_color_black(), 0);
-    lv_obj_set_style_radius(mask_camera, 0, 0);
-    lv_obj_set_style_opa(mask_camera, 128, 0);
-    lv_obj_fade_out(mask_camera, 300, 0);
-    lv_obj_del_delayed(mask_camera, 300);
-    UNLOCKLV();
+    auto *label = lv_label_create(parent);
+    lv_obj_set_style_bg_color(label, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(label, LV_OPA_80, 0);
+    lv_obj_set_style_pad_all(label, 3, 0);
+    lv_obj_align(label, align, 0, y);
+    lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+    return label;
 }
-#define TJE_IMPLEMENTATION
-#include "utils/tiny_jpeg.h"
+
+void camera_ui_init()
+{
+    image.header.w = PreviewWidth;
+    image.header.h = PreviewHeight;
+    image.header.cf = LV_IMG_CF_TRUE_COLOR;
+    image.data_size = PreviewBytes;
+    preview = lv_img_create(lv_scr_act());
+    lv_obj_center(preview);
+    lv_obj_add_flag(preview, LV_OBJ_FLAG_HIDDEN);
+    statusLabel = makeLabel(lv_layer_top(), LV_ALIGN_BOTTOM_MID, -3);
+    noticeLabel = makeLabel(lv_layer_sys(), LV_ALIGN_CENTER, 0);
+    recDot = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(recDot, 9, 9);
+    lv_obj_align(recDot, LV_ALIGN_TOP_RIGHT, -8, 8);
+    lv_obj_set_style_radius(recDot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(recDot, 0, 0);
+    lv_obj_set_style_bg_color(recDot, lv_color_hex(0xff0000), 0);
+    lv_obj_add_flag(recDot, LV_OBJ_FLAG_HIDDEN);
+}
+
+void camera_notice(const char *text)
+{
+    lv_label_set_text(noticeLabel, text);
+    lv_obj_clear_flag(noticeLabel, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(noticeLabel);
+    noticeUntil = monotonicMs() + 2000;
+}
+
+static void flash()
+{
+    auto *mask = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(mask, PreviewWidth, PreviewHeight);
+    lv_obj_set_style_border_width(mask, 0, 0);
+    lv_obj_set_style_bg_color(mask, globalSettings.useBlackFlashBang ? lv_color_black() : lv_color_white(), 0);
+    lv_obj_set_style_radius(mask, 0, 0);
+    lv_obj_set_style_opa(mask, 128, 0);
+    lv_obj_fade_out(mask, 300, 0);
+    lv_obj_del_delayed(mask, 300);
+}
+
+static void showRecording(RecordState state)
+{
+    if (recAnimation)
+        lv_obj_del(recAnimation);
+    lv_obj_add_flag(recDot, LV_OBJ_FLAG_HIDDEN);
+    switch (state)
+    {
+    case RecordState::Recording:
+        recAnimation = lv_rlottie_create_from_raw(lv_layer_top(), 200, 200, lottie_rec);
+        if (recAnimation)
+        {
+            lv_obj_center(recAnimation);
+            lv_rlottie_set_play_mode(recAnimation, LV_RLOTTIE_CTRL_PLAY);
+            lv_obj_add_event_cb(recAnimation, [](lv_event_t *) { recAnimation = nullptr; },
+                                LV_EVENT_DELETE, nullptr);
+            lv_obj_del_delayed(recAnimation, 5000);
+        }
+        lv_obj_clear_flag(recDot, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(recDot);
+        break;
+    case RecordState::Saved:
+        flash();
+        break;
+    case RecordState::Error:
+        camera_notice("REC ERROR");
+        break;
+    case RecordState::Interrupted:
+        camera_notice("REC STOPPED - VIDEO LOST");
+        break;
+    default:
+        break;
+    }
+}
+
+void camera_ui_update()
+{
+    const auto previous = video;
+    video = videoPlayer.poll();
+    if (video.newFrame)
+    {
+        image.data = video.newFrame;
+        lv_img_set_src(preview, &image);
+        lv_obj_clear_flag(preview, LV_OBJ_FLAG_HIDDEN);
+        if (!previous.session)
+            lv_obj_fade_in(preview, 500, 0);
+        lv_obj_invalidate(preview);
+    }
+    if (!video.session && previous.session)
+        lv_obj_add_flag(preview, LV_OBJ_FLAG_HIDDEN);
+
+    if (video.recording != previous.recording)
+        showRecording(video.recording);
+    if (noticeUntil && monotonicMs() >= noticeUntil)
+    {
+        noticeUntil = 0;
+        lv_obj_add_flag(noticeLabel, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    const bool live = current_mode == MODE_MAINPAGE || current_mode == MODE_CAMERA_SETTINGS;
+    CameraEvents events;
+    uiTemperature = cameraWorker.update(video.session, live, globalSettings, events);
+    if (events.photoSaved)
+        flash();
+    if (events.photoFailed && events.settingsFailed)
+        camera_notice("SAVE ERROR");
+    else if (events.photoFailed)
+        camera_notice("PHOTO ERROR");
+    else if (events.settingsFailed)
+        camera_notice("SETTINGS ERROR");
+    else if (events.calibrationFailed)
+        camera_notice("CALIBRATION ERROR");
+
+    const char *status = "";
+    if (live)
+    {
+        if (!video.session)
+            status = "VIDEO OFFLINE";
+        else if (uiTemperature.state == TemperatureState::Frozen)
+            status = "TEMP HOLD";
+        else if (uiTemperature.state == TemperatureState::Stale)
+            status = "TEMP --";
+    }
+    static std::string lastStatus;
+    if (lastStatus != status)
+    {
+        lastStatus = status;
+        if (*status)
+        {
+            lv_label_set_text(statusLabel, status);
+            lv_obj_clear_flag(statusLabel, LV_OBJ_FLAG_HIDDEN);
+        }
+        else
+            lv_obj_add_flag(statusLabel, LV_OBJ_FLAG_HIDDEN);
+    }
+    ui_crosshairs_updatePos();
+    widget_graph_check_visibility();
+}
+
+bool camera_media_busy()
+{
+    return cameraWorker.capturePending() || video.recording == RecordState::Starting ||
+           video.recording == RecordState::Recording || video.recording == RecordState::Stopping;
+}
+
 void camera_take_photo_from_stream()
 {
-    if (cameraUtils.connected == false)
+    if (!video.session || cameraWorker.capturePending())
         return;
-    if (globalSettings.preserveUI == false)
+    std::vector<uint8_t> pixels;
+    if (globalSettings.preserveUI)
     {
-        cameraUtils.readJpegWithExtra(allocateNewFilename());
-    }
-    else
-    {
-        char data[128];
-        sprintf(data, "%s.jpeg", allocateNewFilename());
-        LOCKLV();
-        lv_img_dsc_t *snapshot = lv_snapshot_take(lv_scr_act(), LV_IMG_CF_TRUE_COLOR);
-        tje_encode_to_file(data, 320, 240, 4, snapshot->data);
-        lv_snapshot_free(snapshot);
-        UNLOCKLV();
-    }
-    flash_bang_effect();
-}
-#include "lottie_rec.h"
-extern bool packet_dumping;
-lv_timer_t *tm_create_circle = NULL, *tm_circle = NULL;
-lv_obj_t *circle_REC = NULL;
-lv_obj_t *lot_rec = NULL;
-void camera_record_toggle_dump_stream()
-{
-    if (cameraUtils.connected == false)
-        return;
-    if (packet_dumping == true)
-    {
-        flash_bang_effect();
-        LOCKLV();
-        if (tm_create_circle)
+        pixels.resize(PreviewBytes);
+        lv_img_dsc_t capture{};
+        if (lv_snapshot_take_to_buf(lv_scr_act(), LV_IMG_CF_TRUE_COLOR, &capture,
+                                    pixels.data(), pixels.size()) != LV_RES_OK ||
+            capture.header.w != PreviewWidth || capture.header.h != PreviewHeight)
         {
-            lv_timer_del(tm_create_circle);
-            tm_create_circle = NULL;
-        }
-        if (tm_circle)
-        {
-            lv_timer_del(tm_circle);
-            tm_circle = NULL;
-        }
-        if (lv_obj_is_valid(circle_REC))
-        {
-            lv_obj_del(circle_REC);
-            circle_REC = NULL;
-        }
-        if (lv_obj_is_valid(lot_rec))
-        {
-            lv_obj_del(lot_rec);
-            lot_rec = NULL;
-        }
-        UNLOCKLV();
-        codec_enablePacketDumping(false, NULL);
-    }
-    else
-    {
-        char file_name_buffer[128];
-        const char *name_partial = allocateNewFilename();
-        if (name_partial == NULL)
-        {
-            // TODO: 添加错误提示
+            camera_notice("SNAPSHOT ERROR");
             return;
         }
-        cameraUtils.readJpegWithExtra(name_partial);
-        sprintf(file_name_buffer, "%s.mjpeg", name_partial);
-        codec_enablePacketDumping(true, file_name_buffer);
-        sprintf(file_name_buffer, "%s.raw", name_partial);
-        remove(file_name_buffer); // 避免识别成照片
-        lot_rec = lv_rlottie_create_from_raw(lv_layer_top(), 200, 200, lottie_rec);
-        lv_obj_center(lot_rec);
-        lv_rlottie_set_play_mode(lot_rec, LV_RLOTTIE_CTRL_PLAY);
-        lv_obj_del_delayed(lot_rec, 5000);
+    }
+    const char *base = allocateNewFilename();
+    if (!base || !cameraWorker.capture(base, std::move(pixels)))
+        camera_notice("PHOTO ERROR");
+}
 
-        tm_create_circle = lv_timer_create([](lv_timer_t *tm_out)
-                                           {
-            circle_REC = lv_obj_create(lv_layer_top());
-            lv_obj_set_size(circle_REC, 8, 8);
-            lv_obj_align(circle_REC, LV_ALIGN_TOP_RIGHT, -8, 8);
-            lv_obj_set_style_radius(circle_REC, LV_RADIUS_CIRCLE, 0);
-            lv_obj_set_style_border_width(circle_REC, 0, 0);
-            lv_obj_set_style_bg_color(circle_REC, lv_color_hex(0xFF0000), 0);
-            lv_obj_fade_in(circle_REC, 700, 0);
-            tm_circle = lv_timer_create([](lv_timer_t* tm) {
-                if (lv_obj_is_valid(circle_REC) == false)
-                {
-                    lv_timer_del(tm);
-                    circle_REC = NULL;
-                    return;
-                }
-                if (lv_obj_get_style_opa(circle_REC, 0) <= 5)
-                {
-                    lv_obj_fade_in(circle_REC, 700, 0);
-                }
-                else
-                {
-                    lv_obj_fade_out(circle_REC, 700, 0);
-                }
-                }, 700, NULL);
-            lv_timer_del(tm_create_circle);
-            tm_create_circle = NULL; }, 3000, 0);
+void camera_record_toggle_dump_stream()
+{
+    if (video.recording == RecordState::Recording || video.recording == RecordState::Starting)
+    {
+        videoPlayer.stopRecording();
+        video.recording = RecordState::Stopping;
+        showRecording(video.recording);
+    }
+    else if (video.session && video.recording != RecordState::Stopping)
+    {
+        if (videoPlayer.startRecording(allocateNewFilename()))
+            video.recording = RecordState::Starting;
+        else
+            camera_notice("REC ERROR");
     }
 }

@@ -1,88 +1,42 @@
+#include <cerrno>
 #include "my_main.h"
-pthread_mutex_t lv_mutex;
+#include "lv_drivers/display/sunxifb.h"
 
-/// @brief 热成像刷新线程
-pthread_t thread_app;
-void *thread_app_func(void *)
-{
-    static uint32_t last_color_palette = -1;
-    static uint32_t last_show_center = -1;
-    static int centerRefreshCounter = 0;
-    static uint32_t last_use4117Cursors = -1;
-    static uint32_t last_enableMinValueDisplay = -1;
-    static uint32_t last_enableMaxValueDisplay = -1;
-    while (cameraUtils.connected == false)
-        usleep(100000);
-    sleep(1);
-    LOCKLV();
-    widget_graph_updateSettings();
-    ui_crosshairs_updateVisibility();
-    widget_graph_check_visibility();
-    UNLOCKLV();
-    while (1)
-    {
-        if (last_color_palette != globalSettings.colorPalette)
-        {
-            last_color_palette = globalSettings.colorPalette;
-            cameraUtils.setColorPalette(globalSettings.colorPalette);
-        }
-        if (last_show_center != globalSettings.enableCenterValueDisplay)
-        {
-            last_show_center = globalSettings.enableCenterValueDisplay;
-            cameraUtils.setCenterMeasure(last_show_center);
-        }
-        if (last_use4117Cursors != globalSettings.use4117Cursors)
-        {
-            last_use4117Cursors = globalSettings.use4117Cursors;
-            if (last_use4117Cursors)
-                cameraUtils.set4117Cursor(globalSettings.enableMinValueDisplay, globalSettings.enableMaxValueDisplay);
-            else
-                cameraUtils.set4117Cursor(false, false);
-            last_enableMaxValueDisplay = globalSettings.enableMaxValueDisplay;
-            last_enableMinValueDisplay = globalSettings.enableMinValueDisplay;
-        }
-        if (last_enableMaxValueDisplay != globalSettings.enableMaxValueDisplay || last_enableMinValueDisplay != globalSettings.enableMinValueDisplay)
-        {
-            if (globalSettings.use4117Cursors)
-                cameraUtils.set4117Cursor(globalSettings.enableMinValueDisplay, globalSettings.enableMaxValueDisplay);
-            last_enableMaxValueDisplay = globalSettings.enableMaxValueDisplay;
-            last_enableMinValueDisplay = globalSettings.enableMinValueDisplay;
-        }
-        if (current_mode == MODE_MAINPAGE || current_mode == MODE_CAMERA_SETTINGS)
-        {
-            cameraUtils.getTemperature();
-        }
-        LOCKLV();
-        ui_crosshairs_updatePos();
-        widget_graph_check_visibility();
-        UNLOCKLV();
-        usleep(40000);
-    }
-    return NULL;
-}
-pthread_t thread_ui;
-void *thread_ui_func(void *)
-{
-    HAL::lv_loop();
-}
 int main()
 {
-    sleep(1); // Why?
-    system("mkdir " GALLERY_PATH);
-    pthread_mutex_init(&lv_mutex, NULL);
-    HAL::init();
+    sleep(1);
+    if (mkdir(GALLERY_PATH, 0755) != 0 && errno != EEXIST)
+        perror("Create gallery");
+    if (!HAL::init())
+        return 1;
     readFiles(GALLERY_PATH);
     lv_obj_clear_flag(lv_scr_act(), LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(lv_layer_top(), LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(lv_layer_sys(), LV_OBJ_FLAG_SCROLLABLE);
-    printf("Loop begin\n");
     waitboot_scr_load(lv_scr_act());
+    camera_ui_init();
     widget_graph_create();
+    widget_graph_updateSettings();
     ui_crosshairs_create();
-    pthread_create(&thread_ui, NULL, thread_ui_func, NULL);
-    cameraUtils.initHTTPClient();
-    pthread_create(&thread_app, NULL, thread_app_func, NULL);
-    void *result;
-    pthread_join(thread_ui, &result);
+    cameraWorker.start();
+    HAL::lv_loop();
+
+    // No more UI callbacks may enqueue work. Join before asking the STC8 to cut power.
+    const bool videoSaved = videoPlayer.stop();
+    const bool photoSaved = cameraWorker.stop();
+    PowerManager_stop();
+    const bool settingsSaved = settings_write(globalSettings);
+    sync();
+    const bool ok = videoSaved && photoSaved && settingsSaved;
+    if (!ok)
+        fprintf(stderr, "Save error: video=%d photo=%d settings=%d\n", videoSaved, photoSaved, settingsSaved);
+    if (global_poweroff_request)
+    {
+        camera_notice(ok ? "Power off" : "SAVE ERROR");
+        lv_refr_now(nullptr);
+        usleep(ok ? 500000 : 2000000);
+        PowerManager_powerOff();
+    }
+    sunxifb_exit();
     return 0;
 }

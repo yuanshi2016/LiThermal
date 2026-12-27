@@ -88,11 +88,17 @@ static void image_obj_render(int obj_id)
         lv_canvas_draw_img(obj_canvas, 0, 0, filename_buffer, &canvas_draw_dsc);
         break;
     case PHOTO_TYPE_VIDEO:
-        canvas_draw_dsc.zoom = 128 * 3;
+    {
+        // Old covers are 160x120 HTTP captures. New ones use the first MJPEG frame.
+        lv_img_header_t header{};
+        if (lv_img_decoder_get_info(filename_buffer, &header) != LV_RES_OK || !header.w)
+            break;
+        canvas_draw_dsc.zoom = (240 * 256) / header.w;
         lv_canvas_draw_img(obj_canvas, 0, 0, filename_buffer, &canvas_draw_dsc);
         canvas_draw_dsc.zoom = 256;
         lv_canvas_draw_img(obj_canvas, 10, 10, &clapperboard, &canvas_draw_dsc);
         break;
+    }
     default:
         printf("SKIP\n");
         break;
@@ -112,7 +118,6 @@ static void image_obj_create()
     canvas_draw_dsc.recolor_opa = 0;
     canvas_draw_dsc.zoom = 128 * 3;
     image_pointer_left = image_spare_left;
-    LOCKLV();
     memset(image_src_id, 0xff, sizeof(image_src_id));
     for (int i = 3; i >= 0; --i)
     {
@@ -154,7 +159,6 @@ static void image_obj_create()
     {
         image_obj_render(i);
     }
-    UNLOCKLV();
 }
 
 static void image_obj_slide_left()
@@ -409,7 +413,6 @@ void menu_gallery_show()
         image_spare_left = 0;
     }
     image_obj_create();
-    LOCKLV();
     card_gallery.create(lv_layer_top(), 0, GALLERY_CARD_HIDE_Y, 120, 33, LV_ALIGN_TOP_MID);
     card_gallery.show(CARD_ANIM_NONE);
     card_gallery.move(0, GALLERY_CARD_SHOW_Y);
@@ -419,7 +422,6 @@ void menu_gallery_show()
     lbl_fileid = lv_label_create(card_gallery.obj);
     lv_obj_set_align(lbl_fileid, LV_ALIGN_TOP_MID);
     lv_label_set_text_fmt(lbl_fileid, "%d/%d", centerImageID, totalImages);
-    UNLOCKLV();
     current_state = GALLERY_STATE_LIST;
     HAL::key_press_event[2] = false; // 菜单按钮事件
     HAL::key_press_event[3] = false; // 全屏切换按钮事件
@@ -440,16 +442,12 @@ void menu_gallery_loop(bool has_hal_go_back_event)
     {
         if (current_state == GALLERY_STATE_LIST)
         {
-            LOCKLV();
             menu_gallery_hide();
             current_mode = MODE_MAINPAGE;
-            UNLOCKLV();
         }
         else if (current_state == GALLERY_STATE_FULLSCREEN)
         {
-            LOCKLV();
             full_screen_hide();
-            UNLOCKLV();
         }
     }
     switch (current_state)
@@ -457,23 +455,18 @@ void menu_gallery_loop(bool has_hal_go_back_event)
     case GALLERY_STATE_LIST:
         if (last_encoder_direction > 0)
         {
-            LOCKLV();
             image_obj_slide_right();
-            UNLOCKLV();
             last_encoder_direction = 0;
         }
         else if (last_encoder_direction < 0)
         {
-            LOCKLV();
             image_obj_slide_left();
-            UNLOCKLV();
             last_encoder_direction = 0;
         }
         if (HAL::key_press_event[2])
         {
             HAL::key_press_event[2] = false;
             // printf("Gallery menu requested\n");
-            LOCKLV();
             for (int i = 0; i < 5; ++i)
             {
                 if (i != ((image_pointer_left + 3 - image_spare_left) % 5))
@@ -486,15 +479,12 @@ void menu_gallery_loop(bool has_hal_go_back_event)
                 }
             }
             createDeleteButton(image_obj[(image_pointer_left + 3 - image_spare_left) % 5]);
-            UNLOCKLV();
             current_state = GALLERY_STATE_MENU;
         }
         if (HAL::key_press_event[3])
         {
             HAL::key_press_event[3] = false;
-            LOCKLV();
             full_screen_show(image_src_id[(image_pointer_left + 3 - image_spare_left) % 5]);
-            UNLOCKLV();
         }
         break;
     case GALLERY_STATE_FULLSCREEN:
@@ -512,31 +502,25 @@ void menu_gallery_loop(bool has_hal_go_back_event)
         if (HAL::key_press_event[3])
         {
             HAL::key_press_event[3] = false;
-            LOCKLV();
             full_screen_hide();
-            UNLOCKLV();
         }
+        break;
     case GALLERY_STATE_MENU:
         if (last_encoder_direction > 0)
         {
-            LOCKLV();
             image_obj_slide_right();
-            UNLOCKLV();
             last_encoder_direction = 0;
             current_state = GALLERY_STATE_LIST;
         }
         else if (last_encoder_direction < 0)
         {
-            LOCKLV();
             image_obj_slide_left();
-            UNLOCKLV();
             last_encoder_direction = 0;
             current_state = GALLERY_STATE_LIST;
         }
         if (HAL::key_press_event[2] || has_hal_go_back_event)
         {
             HAL::key_press_event[2] = false;
-            LOCKLV();
             for (int i = 0; i < 5; ++i)
             {
                 if (lv_obj_get_child_cnt(image_obj[i]) >= 2)
@@ -545,7 +529,6 @@ void menu_gallery_loop(bool has_hal_go_back_event)
                     lv_obj_del(btn);
                 }
             }
-            UNLOCKLV();
             current_state = GALLERY_STATE_LIST;
         }
         HAL::key_press_event[3] = false;

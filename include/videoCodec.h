@@ -1,34 +1,52 @@
 #pragma once
-#ifdef __cplusplus
-extern "C"
-{
-#endif
+#include <atomic>
+#include <stdint.h>
+#include <string>
 
+extern "C" {
 #include <libavcodec/avcodec.h>
-#include <libswscale/swscale.h>
 #include <libavformat/avformat.h>
-#include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
-
-#ifdef __cplusplus
 }
-#endif
 
-bool codec_openStream(const char *url);
+constexpr int PreviewWidth = 320;
+constexpr int PreviewHeight = 240;
+constexpr int PreviewBytes = PreviewWidth * PreviewHeight * 4;
 
-void codec_closeEverything();
-/**
- * @brief 使能或禁用数据包转储
- * @param en 使能或禁用
- * @param dump_target 转储目标文件
- * @example codec_enablePacketDumping(true, "dump.mjpeg");
- * @example codec_enablePacketDumping(false, NULL);
- * @note 在getFrame时会自动转储获取到的MJPEG数据包，结束录制时调用codec_enablePacketDumping(false, NULL)关闭转储
- */
-void codec_enablePacketDumping(bool en, const char *dump_target);
-/**
- * @brief 获取解码后的帧
- * @return AVFrame* 解码后的帧
- * @note 该函数会阻塞直到获取到一帧解码后的图像
- */
-AVFrame *codec_getFrame();
+// Only the stream thread touches the FFmpeg objects, including the muxer.
+class VideoCodec
+{
+public:
+    explicit VideoCodec(const std::atomic<bool> &stop) : stopping(stop) {}
+    ~VideoCodec() { closeInput(); }
+    VideoCodec(const VideoCodec &) = delete;
+    VideoCodec &operator=(const VideoCodec &) = delete;
+
+    bool open(const char *url);
+    void closeInput();
+    bool readFrame();
+    bool convert(uint8_t *pixels, size_t capacity);
+    bool startRecording(const std::string &base);
+    bool writePacket();
+    bool finishRecording();
+    bool recording() const { return output != nullptr; }
+
+private:
+    const std::atomic<bool> &stopping;
+    AVFormatContext *input = nullptr;
+    AVCodecContext *decoder = nullptr;
+    AVFrame *frame = nullptr;
+    AVPacket *packet = nullptr;
+    SwsContext *scale = nullptr;
+    int streamIndex = -1;
+    int64_t deadline = 0;
+    static int interrupt(void *opaque);
+    bool initInput(const char *url);
+
+    AVFormatContext *output = nullptr;
+    int syncFd = -1;
+    bool headerWritten = false;
+    bool packetFailed = false;
+    int64_t completeBytes = 0;
+    std::string videoPath;
+};

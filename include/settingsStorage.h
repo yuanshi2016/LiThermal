@@ -25,4 +25,4 @@ extern settingsStorage_t globalSettings;
 
 void settings_default();
 void settings_load();
-void settings_save();
+bool settings_write(const settingsStorage_t &settings);

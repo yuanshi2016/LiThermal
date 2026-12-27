@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdint>
+#include <string>
 #define CAMERA_HOST_URL "http://192.168.64.64"
 
 typedef struct temperature_point_t
@@ -11,7 +13,6 @@ typedef struct temperature_point_t
         float positionX;
         float positionY;
     } MaxTemperaturePoint, MinTemperaturePoint;
-    bool isFreezedata;
 } temperature_point_t;
 
 // 摄像头调色板
@@ -37,23 +38,41 @@ typedef struct temperature_point_t
 #define IR_DNR_MODE_CLOSE 0
 #define IR_DNR_MODE_GENERAL 1
 #define IR_DNR_MODE_ADVANCED 2
+enum class TemperatureState { Stale, Frozen, Valid };
+
+struct TemperatureSample
+{
+    temperature_point_t value{};
+    TemperatureState state = TemperatureState::Stale;
+    uint64_t receivedMs = 0;
+    uint32_t sequence = 0;
+    uint32_t session = 0;
+
+    TemperatureState status(uint64_t nowMs, uint32_t currentSession) const
+    {
+        if (!currentSession || session != currentSession || nowMs - receivedMs >= 500)
+            return TemperatureState::Stale;
+        return state;
+    }
+};
+
+uint64_t monotonicMs();
+TemperatureSample parseTemperature(const std::string &json);
+
 class CameraUtils
 {
 public:
-    temperature_point_t lastResult;
-    float lastCenterTemperature;
-    bool connected = false;
-    bool checkCameraConnection(); // 检查摄像头连接
-    void setCameraIP();           // 设置摄像头固定IP
-    void initHTTPClient();        // 初始化HTTP客户端（即设置HTTP认证）
-    void getTemperature();        // 获取摄像头温度信息
-    void setColorPalette(int palette);
+    bool checkCameraConnection();
+    bool setCameraIP();
+    void initHTTPClient();
+    TemperatureSample getTemperature();
+    bool setColorPalette(int palette);
     void setDigitalNoiceReduce(int mode, int frameLevel, int interFrameLevel);
     void setDigitalDetailEnhancement(bool en, int level);
-    float readJpegWithExtra(const char *save_filename = NULL, int result_x = 160 / 2, int result_y = 120 / 2);
-    void setCenterMeasure(bool en);
-    void calibrateManually();
-    void set4117Cursor(bool min, bool max);
+    bool readJpegWithExtra(const std::string &base);
+    bool setCenterMeasure(bool en);
+    bool calibrateManually();
+    bool set4117Cursor(bool min, bool max);
 };
 
 extern CameraUtils cameraUtils;
