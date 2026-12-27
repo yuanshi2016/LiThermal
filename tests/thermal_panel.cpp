@@ -138,7 +138,7 @@ static void actions()
     render("raw");
     assert(!panelComparing() && inspect(lv_scr_act(), "No reference"));
     assert(screen[81][73].ch.red > 220 && screen[80][73].ch.red < 50);
-    turn(-1);
+    turn(-2);
     press(Action::Export);
     turn(-1);
     press(Action::SetReference);
@@ -164,6 +164,7 @@ static void actions()
     press();
     turn(1);
     assert(!panelComparing());
+    back();
     press();
     press();
     render("compare");
@@ -171,7 +172,7 @@ static void actions()
     turn(1);
     press(Action::Export);
     assert(panelComparing());
-    turn(2);
+    turn(3);
     press();
     turn(55);
     checkRegion(119, 48, 32, 24);
@@ -224,6 +225,169 @@ static void encoder()
     assert(!panelComparing());
     panelClose();
     puts("PASS bounded encoder pulses, overflow extremes, ROI carry and comparison reset");
+}
+
+static void zones()
+{
+    sampleBoard();
+    panelOpen(lv_scr_act(), current, 218, {}, nullptr, -1);
+    turn(-1);
+    render("zones");
+    assert(inspect(lv_scr_act(), "A   AVG") && inspect(lv_scr_act(), "C   AVG"));
+    press();
+    assert(panelInput(INT_MIN, false, false) == Action::None); // Wrap to C.
+    checkRegion(112, 48, 32, 24);
+    back();
+    checkRegion(64, 48, 32, 24);
+    press();
+    assert(panelInput(INT_MAX, false, false) == Action::None); // One zone only.
+    checkRegion(16, 48, 32, 24);
+    press();
+    turn(1);
+    press();
+    turn(-8);
+    press();
+    checkRegion(8, 48, 32, 24);
+    turn(-1);
+    press();
+    turn(1);
+    press();
+    turn(1);
+    press();
+    turn(7);
+    press();
+    turn(2);
+    press();
+    turn(-8);
+    press();
+    checkRegion(119, 48, 24, 24);
+    turn(2);
+    press(Action::SetReference);
+    const Regions saved = panelRegions();
+    assert(saved.active == 2 && saved.area[0].x == 64 && saved.area[1].x == 8);
+    panelOpenRegions(lv_scr_act(), current, 218, saved, &reference, 173);
+    checkRegion(119, 48, 24, 24);
+    assert(!panelComparing());
+    turn(5);
+    press();
+    press();
+    turn(3);
+    press();
+    render("zones-diff");
+    assert(inspect(lv_scr_act(), "+7.5°C") && inspect(lv_scr_act(), "-3.0°C"));
+    assert(inspect(lv_scr_act(), "+0.0°C") && inspect(lv_scr_act(), "B   DIFF"));
+    turn(1);
+    press();
+    checkRegion(64, 48, 32, 24);
+    turn(-2);
+    press(Action::Export);
+    assert(panelComparing() && panelRegions().active == 0);
+    panelClose();
+
+    Regions invalid = saved;
+    invalid.active = INT_MIN;
+    invalid.area[1] = {0, 0, INT_MAX, 0};
+    panelOpenRegions(lv_scr_act(), current, 219, invalid, &reference, 173);
+    assert(panelRegions().active == 0 && panelRegions().area[1].x == 16);
+    assert(panelRegions().area[2].x == 119 && !panelComparing());
+    panelClose();
+    puts("PASS A/B/C independent regions, switch undo, reopen, three deltas and active export");
+}
+
+static void alignment()
+{
+    sampleBoard();
+    panelOpen(lv_scr_act(), current, 218, {}, &reference, 173);
+    turn(5);
+    press();
+    turn(1); // Ref X
+    press();
+    assert(panelInput(INT_MAX, false, false) == Action::None);
+    turn(3);
+    press();
+    turn(1); // Ref Y
+    press();
+    turn(-4);
+    render("align");
+    assert(inspect(lv_scr_act(), "Ref X  +11") && inspect(lv_scr_act(), "Ref Y  -4"));
+    assert(screen[74][66].ch.red > 220 && screen[70][232].ch.green > 200);
+    assert(!panelComparing() && !panelShift().x && !panelShift().y);
+    back(); // Undo just Y.
+    render();
+    assert(inspect(lv_scr_act(), "Ref X  +11") && inspect(lv_scr_act(), "Ref Y  +0"));
+    press();
+    turn(-4);
+    press();
+    turn(1);
+    assert(panelInput(1, true, false) == Action::None && !panelComparing());
+    turn(-1);
+    press(); // Explicit same-view confirmation, separate from both edits.
+    assert(panelComparing() && panelShift().x == 11 && panelShift().y == -4);
+    render("aligned");
+    Stats a{}, b{};
+    assert(measure(current, {64, 48, 32, 24}, a) && measure(reference, {75, 44, 32, 24}, b));
+    char expected[32];
+    std::snprintf(expected, sizeof(expected), "%+.1f°C", a.mean - b.mean);
+    assert(inspect(lv_scr_act(), expected));
+    turn(1);
+    press(Action::Export);
+    turn(-1);
+    press(); // End diff
+    assert(!panelComparing() && !panelShift().x && !panelShift().y);
+    press();
+    turn(-1);
+    press();
+    turn(8);
+    press();
+    back(); // Cancel all tentative alignment.
+    press();
+    press();
+    assert(panelComparing() && !panelShift().x && !panelShift().y);
+    panelClose();
+    puts("PASS manual reference shift, undo, explicit confirmation and matched mean delta");
+}
+
+static void coverage()
+{
+    Regions initial;
+    initial.area[0] = {8, 4, 32, 24};
+    initial.area[1] = {0, 119, 1, 1};
+    initial.area[2] = {159, 0, 1, 1};
+    panelOpenRegions(lv_scr_act(), current, 218, initial, &reference, 173);
+    turn(5);
+    press();
+    turn(1);
+    press();
+    turn(-40);
+    press();
+    turn(1);
+    press();
+    turn(40);
+    press();
+    turn(1);
+    press();
+    assert(panelComparing() && panelShift().x == -8 && panelShift().y == 16);
+    turn(3);
+    press();
+    turn(1); // B falls outside the translated plane.
+    press();
+    render("outside");
+    assert(!panelComparing() && !panelShift().x && !panelShift().y);
+    assert(inspect(lv_scr_act(), "Outside ref") && inspect(lv_scr_act(), "Outside"));
+    press();
+    turn(-1);
+    press();
+    assert(panelComparing() && panelShift().x == -8 && panelShift().y == 16);
+    press();
+    turn(1);
+    press();
+    turn(-2); // Clear then End diff. CSV is unavailable during partial overlap.
+    press();
+    turn(1);
+    press(Action::Export);
+    assert(!panelComparing());
+    panelClose();
+    puts("PASS alignment bounds, outside-reference zones, blocked partial exports and recovery");
 }
 
 static void corners()
@@ -283,7 +447,7 @@ static void lifetime()
         panelOpen(parent, current, i, {1, 1, 1, 1}, &reference, 999);
         render();
         assert(inspect(parent, "21.5°C") && inspect(parent, "No reference"));
-        turn(-1);
+        turn(-2);
         press(Action::Export);
         lv_obj_del(parent);
         panelClose();
@@ -305,6 +469,9 @@ int main()
     initDisplay();
     actions();
     encoder();
+    zones();
+    alignment();
+    coverage();
     corners();
     lifetime();
     return 0;

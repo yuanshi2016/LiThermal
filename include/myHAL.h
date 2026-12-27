@@ -16,6 +16,7 @@ typedef enum {
     MODE_GALLERY_MENU,
     MODE_CAMERA_SETTINGS,
     MODE_SYSTEM_SETTINGS,
+    MODE_DEVICE_TOOLS,
 }current_mode_t;
 extern current_mode_t current_mode;         // 当前设备所处模式
-extern int last_encoder_direction;          // 相册保留旋钮步数，主界面只取方向
+extern int last_encoder_direction;          // 相册和高级设置保留旋钮步数，主界面只取方向

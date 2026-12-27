@@ -14,6 +14,7 @@ import sys
 WIDTH, HEIGHT = 160, 120
 PLANE = struct.Struct("<%df" % (WIDTH * HEIGHT))
 HEADER = "source_id,reference_id,x,y,current_c,reference_c,current_minus_ref_c".split(",")
+OFFSET_HEADER = HEADER + ["reference_x", "reference_y"]
 CAP = re.compile(r"CAP[0-9]{5}")
 NUMBER = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,3})?")
 
@@ -31,14 +32,25 @@ def load(album, name):
     return values
 
 
-def verify(path, album, roi):
+def coordinate(pair, line):
+    if not all(re.fullmatch(r"[0-9]{1,3}", s) for s in pair):
+        raise ValueError(f"第 {line} 行坐标格式错误")
+    x, y = map(int, pair)
+    if x >= WIDTH or y >= HEIGHT:
+        raise ValueError(f"第 {line} 行坐标越界")
+    return x, y
+
+
+def verify(path, album, roi, offset=None):
     points = []
+    dx = dy = 0
     with path.open("r", encoding="utf-8-sig", newline="") as file:
         rows = csv.reader(file, strict=True)
-        if next(rows, None) != HEADER:
+        header = next(rows, None)
+        if header not in (HEADER, OFFSET_HEADER):
             raise ValueError("CSV 表头与导出格式不符")
         for line, row in enumerate(rows, 2):
-            if len(row) != len(HEADER) or len(points) >= WIDTH * HEIGHT:
+            if len(row) != len(header) or len(points) >= WIDTH * HEIGHT:
                 raise ValueError(f"第 {line} 行列数错误或数据过多")
             if not points:
                 source, ref = row[:2]
@@ -51,17 +63,24 @@ def verify(path, album, roi):
                 baseline = load(album, ref) if ref else None
             if row[:2] != [source, ref]:
                 raise ValueError(f"第 {line} 行照片编号发生变化")
-            if not all(re.fullmatch(r"[0-9]{1,3}", s) for s in row[2:4]):
-                raise ValueError(f"第 {line} 行坐标格式错误")
-            x, y = map(int, row[2:4])
-            if x >= WIDTH or y >= HEIGHT:
-                raise ValueError(f"第 {line} 行坐标越界")
+            x, y = coordinate(row[2:4], line)
+            if header == OFFSET_HEADER:
+                if baseline is None:
+                    raise ValueError("坐标对位需要基准照片")
+                rx, ry = coordinate(row[7:9], line)
+                if not points:
+                    dx, dy = rx - x, ry - y
+                    if not (dx or dy):
+                        raise ValueError("基准坐标偏移为零")
+                if (rx - x, ry - y) != (dx, dy):
+                    raise ValueError(f"第 {line} 行基准坐标偏移发生变化")
             i = y * WIDTH + x
             points.append(i)
             expected = [current[i]]
             if baseline is not None:
                 # The exporter subtracts the original samples before rounding.
-                expected.extend([baseline[i], current[i] - baseline[i]])
+                ref_value = baseline[(y + dy) * WIDTH + x + dx]
+                expected.extend([ref_value, current[i] - ref_value])
             elif row[5:] != ["", ""]:
                 raise ValueError(f"第 {line} 行无参考照片时参考温度和温差必须留空")
             for col, value in enumerate(expected, 4):
@@ -80,16 +99,22 @@ def verify(path, album, roi):
     if roi is not None and tuple(roi) != (x, y, w, h):
         raise ValueError(f"实际矩形 {x} {y} {w} {h} 与 --roi 不符")
 
+    if offset is not None and (tuple(offset) != (dx, dy) or baseline is None):
+        raise ValueError("基准照片位置与 --offset 不符")
     print(f"核验通过  ROI {x} {y} {w} {h}，共 {len(points)} 点")
-    for name, values in ((source, current), (ref, baseline)):
+    shift = dy * WIDTH + dx
+    if shift:
+        print(f"基准相对当前  X {dx:+d}  Y {dy:+d} 像素")
+    for name, values, origin in ((source, current, 0), (ref, baseline, shift)):
         if values is None:
             continue
-        hot = max(points, key=values.__getitem__)
-        low = min(values[i] for i in points)
-        mean = math.fsum(values[i] for i in points) / len(points)
+        region = [i + origin for i in points]
+        hot = max(region, key=values.__getitem__)
+        low = min(values[i] for i in region)
+        mean = math.fsum(values[i] for i in region) / len(points)
         print(f"{name}  {low:.6g} 至 {values[hot]:.6g} °C，热点 ({hot % WIDTH}, {hot // WIDTH})，均值 {mean:.6g} °C")
     if baseline is not None:
-        delta = math.fsum(current[i] - baseline[i] for i in points) / len(points)
+        delta = math.fsum(current[i] - baseline[i + shift] for i in points) / len(points)
         print(f"平均温差（当前减参考） {delta:+.6g} °C")
     if roi is None:
         print("矩形由 CSV 推算。核对是否缺少整行请指定 --roi。")
@@ -100,9 +125,10 @@ def main(argv=None):
     parser.add_argument("csv", type=Path, help="设备导出的 CSV 文件")
     parser.add_argument("--album", type=Path, metavar="PATH", help="RAW 所在目录，默认是 CSV 所在目录的上一级")
     parser.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"), help="已知矩形的左上坐标、宽和高")
+    parser.add_argument("--offset", type=int, nargs=2, metavar=("DX", "DY"), help="基准相对于当前图的传感器像素偏移")
     args = parser.parse_args(argv)
     try:
-        verify(args.csv, args.album or args.csv.parent.parent, args.roi)
+        verify(args.csv, args.album or args.csv.parent.parent, args.roi, args.offset)
     except (OSError, ValueError, csv.Error) as error:
         print(f"核验失败  {error}", file=sys.stderr)
         return 1

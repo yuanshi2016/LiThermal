@@ -45,9 +45,14 @@ chmod 755 "$package"/UDISK/*
     cd "$package"
     printf 'app_base=%s\napp_source=%s\nsdk_commit=%s\ngcc=%s\n' "$base" "$source_kind" "$revision" \
         "$("${prefix}gcc" -dumpversion)" > build-info.txt
-    sha256sum UDISK/* build-info.txt source.sha256 > SHA256SUMS
+    notices=()
+    if [[ -f "$work/source/src/fonts/LICENSE-tools.txt" ]]; then
+        notices=(LICENSE-tools.txt)
+        cp -- "$work/source/src/fonts/LICENSE-tools.txt" .
+    fi
+    sha256sum UDISK/* build-info.txt source.sha256 "${notices[@]}" > SHA256SUMS
     sha256sum -c SHA256SUMS
-    tar -czf "$work/LiThermal-armhf.tar.gz" UDISK SHA256SUMS source.sha256 build-info.txt
+    tar -czf "$work/LiThermal-armhf.tar.gz" UDISK SHA256SUMS source.sha256 build-info.txt "${notices[@]}"
 )
 mkdir -p -- "$destination"
 output=$(mktemp -d "$destination/LiThermal-armhf.XXXXXXXX")

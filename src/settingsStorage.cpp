@@ -18,11 +18,13 @@ namespace
 // extensions so the legacy header, fields and tail retain their offsets.
 constexpr uint32_t Head = 0x80000001, Tail = 0x1715600D;
 constexpr uint32_t Magic = 0x5354494c; // LITS in little endian
-constexpr uint32_t Version = 1;
+constexpr uint32_t Version = 2;
 constexpr size_t LegacySize = 14 * sizeof(uint32_t);
 static_assert(offsetof(settingsStorage_t, __tail) + 4 == LegacySize, "Legacy settings changed");
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "LiThermal settings use little endian");
 constexpr size_t ExtraBytes = sizeof(settingsStorage_t) - LegacySize;
+constexpr uint32_t extensionLengths[] = {0, 0, 13 * sizeof(uint32_t)};
+static_assert(ExtraBytes == extensionLengths[Version], "Version the settings extension");
 constexpr size_t PrefixSize = LegacySize + 3 * sizeof(uint32_t);
 constexpr size_t RecordSize = PrefixSize + ExtraBytes + sizeof(uint32_t);
 constexpr char previousPath[] = SETTINGS_PATH ".bak";
@@ -37,6 +39,9 @@ settingsStorage_t defaults()
     s.brightness = 170;
     s.colorPalette = IR_COLOR_PALETTE_DEFAULT;
     s.enableCenterValueDisplay = true;
+    s.noiseSpatial = s.noiseTemporal = s.detailStrength = 50;
+    s.imageBrightness = s.imageContrast = 50;
+    s.highLimitC = 70;
     return s;
 }
 
@@ -109,7 +114,7 @@ File readRecord(const char *path, settingsStorage_t &out)
         const auto count = word(data, LegacySize + 8);
         if (version > Version)
             return File::Unsupported; // Never overwrite a newer settings record.
-        if (version != Version || count != ExtraBytes || n != RecordSize ||
+        if (!version || count != extensionLengths[version] || n != PrefixSize + count + 4 ||
             word(data, n - 4) != crc32(data.data(), n - 4))
             return File::Damaged;
         memcpy(values + LegacySize, data.data() + PrefixSize, count);
@@ -117,7 +122,7 @@ File readRecord(const char *path, settingsStorage_t &out)
     if (!settings_valid(candidate))
         return File::Damaged;
     out = candidate;
-    return n == LegacySize ? File::Legacy : File::Valid;
+    return n == LegacySize || word(data, LegacySize + 4) < Version ? File::Legacy : File::Valid;
 }
 
 bool syncFile(int fd, bool directory = false)
@@ -180,7 +185,13 @@ bool settings_valid(const settingsStorage_t &s)
            s.graphRefreshInterval < 7 && s.graphSize <= 1 && s.enableGraph <= 1 &&
            s.enableMaxValueDisplay <= 1 && s.enableMinValueDisplay <= 1 &&
            s.enableCenterValueDisplay <= 1 && s.preserveUI <= 1 &&
-           s.useBlackFlashBang <= 1 && s.use4117Cursors <= 1;
+           s.useBlackFlashBang <= 1 && s.use4117Cursors <= 1 &&
+           s.noiseMode <= 3 && s.noiseSpatial <= 100 && s.noiseTemporal <= 100 &&
+           s.detailMode <= 2 && s.detailStrength <= 100 &&
+           s.imageBrightness <= 100 && s.imageContrast <= 100 &&
+           s.enableHighAlarm <= 1 && s.enableLowAlarm <= 1 && s.showPeak <= 1 &&
+           s.highLimitC >= -273 && s.highLimitC <= 3000 && s.lowLimitC >= -273 &&
+           s.lowLimitC <= 3000 && s.lowLimitC < s.highLimitC && s.recordTemperature <= 1;
 }
 
 void settings_default() { globalSettings = defaults(); }

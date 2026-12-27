@@ -91,7 +91,7 @@ bool matchesBlock(int fd, const std::string &bytes, off_t &checked, off_t sent)
 
 template <typename Consumer>
 bool renderRows(int id, const Map &current, Rect region, const GalleryCapture *reference,
-                const Map *baseline, Consumer consume)
+                const Map *baseline, int refDx, int refDy, Consumer consume)
 {
     char prefix[32];
     if (reference)
@@ -104,7 +104,11 @@ bool renderRows(int id, const Map &current, Rect region, const GalleryCapture *r
     std::ostringstream rows;
     rows.imbue(std::locale::classic());
     rows.precision(std::numeric_limits<float>::max_digits10);
-    rows << "source_id,reference_id,x,y,current_c,reference_c,current_minus_ref_c\r\n";
+    const bool shifted = refDx || refDy;
+    rows << "source_id,reference_id,x,y,current_c,reference_c,current_minus_ref_c";
+    if (shifted)
+        rows << ",reference_x,reference_y";
+    rows << "\r\n";
     int count = 0;
     for (int y = region.y; y < region.y + region.h; ++y)
     {
@@ -114,7 +118,12 @@ bool renderRows(int id, const Map &current, Rect region, const GalleryCapture *r
             const double value = current.values[i];
             rows << prefix << x << ',' << y << ',' << value << ',';
             if (baseline)
-                rows << baseline->values[i] << ',' << value - baseline->values[i];
+            {
+                const double ref = baseline->values[(y + refDy) * Width + x + refDx];
+                rows << ref << ',' << value - ref;
+                if (shifted)
+                    rows << ',' << x + refDx << ',' << y + refDy;
+            }
             else
                 rows << ',';
             rows << "\r\n";
@@ -258,13 +267,19 @@ bool matchesMap(const char *directory, const GalleryCapture &shown, const Map &m
 }
 
 bool exportCsv(const char *directory, const GalleryCapture &shown, const Map &current, Rect region,
-               const GalleryCapture *reference, const Map *baseline, std::string &filename)
+               const GalleryCapture *reference, const Map *baseline, std::string &filename,
+               int refDx, int refDy)
 {
     filename.clear();
     Stats stats;
     if ((reference == nullptr) != (baseline == nullptr) ||
         (reference && (reference->id == shown.id || !shown.sameDirectory(*reference))) ||
         !measure(current, region, stats))
+        return false;
+    // Bound the shifts before adding them, including INT_MIN/MAX callers.
+    if ((!reference && (refDx || refDy)) ||
+        refDx < -region.x || refDx > Width - region.w - region.x ||
+        refDy < -region.y || refDy > Height - region.h - region.y)
         return false;
     std::unique_ptr<Map> scratch(new (std::nothrow) Map);
     const auto sourcesMatch = [&] {
@@ -288,7 +303,7 @@ bool exportCsv(const char *directory, const GalleryCapture &shown, const Map &cu
     try
     {
         const auto render = [&](auto consume) {
-            return renderRows(shown.id, current, region, reference, baseline, consume);
+            return renderRows(shown.id, current, region, reference, baseline, refDx, refDy, consume);
         };
         return file.save(render) && syncFile(output.fd, true) && syncFile(album.fd, true) &&
                sourcesMatch() && sameEntry(album.fd, csvFolder, folder, true) && file.publish(filename);

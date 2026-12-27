@@ -26,6 +26,7 @@ struct VideoStatus
     uint64_t continuousSinceMs;
     RecordState stoppingError = RecordState::Idle;
     StorageInfo storage{};
+    bool timelineError = false;
 
     RecordState recordingDisplay() const
     {
@@ -48,10 +49,13 @@ public:
     // Hiding stops BGRA conversion and display handoff only. Sessions and
     // recordings remain live. Repeated calls with the same value are cheap.
     void setPreviewVisible(bool visible);
+    // Display only. Each control ranges from 0 to 100, neutral at 50.
+    void setPreviewTone(unsigned brightness, unsigned contrast);
     void setStatsEnabled(bool enabled);
     VideoStats stats();
     void watchStorage(const char *directory) { recorder.watchStorage(directory); }
-    bool startRecording(const CaptureTarget &base);
+    bool startRecording(const CaptureTarget &base, bool logTemperature = false);
+    void setTemperature(const TemperatureSample &sample) { recorder.setTemperature(sample); }
     void stopRecording();
 
 private:
@@ -65,6 +69,8 @@ private:
     // Odd preview epochs are hidden. Reject work crossing even a hide/show
     // cycle that happens entirely during a single conversion.
     std::atomic<unsigned> previewEpoch{0}, statsEpoch{0};
+    // Publish the pair atomically, so one entire frame uses one setting.
+    std::atomic<unsigned> previewTone{50u | (50u << 8)};
     VideoStats counters;
     uint64_t pendingSinceUs = 0;
     // The decoder writes into its own slot without holding the UI lock.

@@ -17,6 +17,7 @@
 static const char *jpegPath = "DCIM/CAP00000.jpeg";
 static const char *rawPath = "DCIM/CAP00000.raw";
 static const char *videoPath = "DCIM/CAP00000.mjpeg";
+static const char *logPath = "DCIM/CAP00000.t.csv";
 static const std::string jpeg(12223, 'J'), raw(76800, 'R');
 static uint64_t available = 64 * 1024 * 1024;
 static int mode, queryError;
@@ -130,7 +131,7 @@ static void changes()
 {
     const auto target = reserve();
     StorageError error;
-    for (auto *late : {jpegPath, rawPath, videoPath})
+    for (auto *late : {jpegPath, rawPath, videoPath, logPath})
     {
         save(late);
         assert(!writeCapturePair(target, raw, jpeg, &error) && error == StorageError::Changed);
@@ -159,6 +160,10 @@ static void changes()
     syncHook = [](int) { save(jpegPath); return 0; };
     assert(!writeCapturePair(target, raw, jpeg, &error) && error == StorageError::Changed);
     assert(contents(jpegPath) == "host" && unlink(jpegPath) == 0);
+    emptyAlbum();
+    syncHook = [](int) { save(logPath); return 0; };
+    assert(!writeCapturePair(target, raw, jpeg, &error) && error == StorageError::Changed);
+    assert(contents(logPath) == "host" && unlink(logPath) == 0);
     emptyAlbum();
     syncHook = [](int) {
         syncHook = [](int) { overwrite(rawPath); return 0; };

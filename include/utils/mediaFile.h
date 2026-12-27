@@ -9,6 +9,7 @@ enum class StorageError { None, Full, ReadOnly, Changed, IO };
 
 // Leave room for directory updates and for finishing an existing capture.
 constexpr uint64_t StorageReserveBytes = 2 * 1024 * 1024;
+constexpr const char *RecordingTimelineSuffix = ".t.csv";
 
 struct StorageInfo
 {

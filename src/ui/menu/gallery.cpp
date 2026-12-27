@@ -1,6 +1,7 @@
 #include <my_main.h>
 #include "thermalReview.h"
 #include "utils/thermalFiles.h"
+#include "utils/recordingTimeline.h"
 #include <cerrno>
 #include <condition_variable>
 #include <system_error>
@@ -15,6 +16,7 @@ struct GalleryFrame
     int id;
     bool full, video, ok;
     GalleryCapture capture;
+    timeline::Playback playback;
     thermal::PhotoPtr photo;
     bool referenceChanged, mediaChanged;
     alignas(32) uint8_t pixels[PreviewBytes + AV_INPUT_BUFFER_PADDING_SIZE];
@@ -57,20 +59,22 @@ class GalleryDecoder
     Request request{};
     GalleryFrame frame;
 
-    void decode(VideoCodec &codec, const Request &job)
+    void decode(VideoCodec &codec, timeline::Reader &log, const Request &job)
     {
         frame.id = job.id;
         frame.full = job.full;
+        frame.playback = {};
         // At end of a raw MJPEG, reopen and start again at the first complete frame.
         frame.mediaChanged = false;
         bool decoded = job.advance && codec.readFrame();
         if (!decoded && !cancel)
         {
+            log.close();
             GalleryCapture next;
             const int fd = openGalleryMedia(GALLERY_PATH, job.id, job.full, next);
             // Reopening on loop must not silently switch to a replacement
             // photo or a different video under the same CAP number.
-            frame.mediaChanged = job.advance && (!next.hasVideo() || !next.sameGroup(frame.capture));
+            frame.mediaChanged = job.advance && !next.sameVideo(frame.capture);
             frame.capture = next;
             if (frame.mediaChanged)
             {
@@ -79,11 +83,24 @@ class GalleryDecoder
             }
             else
                 decoded = openMedia(codec, fd) && codec.readFrame();
+            if (decoded && job.full && next.hasVideo() && !cancel)
+                log.open(openGalleryTimeline(GALLERY_PATH, next), next.files[GalleryCapture::Video].st_size);
         }
         frame.video = frame.capture.hasVideo();
         frame.ok = decoded && !cancel && codec.convert(frame.pixels, sizeof(frame.pixels));
         if (!job.full || !frame.video || !frame.ok)
+        {
+            log.close();
             codec.closeInput();
+        }
+        else if (log.active())
+        {
+            const auto encoded = codec.referenceFrame(false);
+            if (encoded.packet)
+                log.next(encoded.packet->data, encoded.packet->size, frame.playback);
+            else
+                log.close();
+        }
 
         // Only a full still photo needs a temperature plane. Keep all file
         // access and the previous reference check off the LVGL thread.
@@ -99,6 +116,7 @@ class GalleryDecoder
     void run()
     {
         VideoCodec codec(cancel);
+        timeline::Reader log;
         std::unique_lock<std::mutex> lock(mutex);
         for (;;)
         {
@@ -111,9 +129,12 @@ class GalleryDecoder
             lock.unlock();
             frame.photo.reset();
             if (job.id < 0)
+            {
+                log.close();
                 codec.closeInput();
+            }
             else
-                decode(codec, job);
+                decode(codec, log, job);
             lock.lock();
             ready = !cancel && job.id >= 0;
         }
@@ -181,11 +202,13 @@ int pendingDelete = -1;
 bool deleteFailed = false;
 uint32_t deleteFailedAt;
 lv_obj_t *fullscreen = nullptr;
+lv_obj_t *frameTemperatures = nullptr;
 lv_obj_t *deleteButton = nullptr;
 bool dirty[5];
 GalleryCapture displayed[5];
 int requestedId = -1;
 uint32_t lastFrameAt;
+uint32_t nextFrameDelay = 40;
 bool playing = false;
 
 static lv_obj_t *image_obj[5];
@@ -273,10 +296,38 @@ static void full_screen_hide()
     if (fullscreen)
         lv_obj_del(fullscreen);
     fullscreen = nullptr;
+    frameTemperatures = nullptr;
     current_state = GALLERY_STATE_LIST;
 }
 
 static void rescanGallery(const char *message);
+
+static void showFrameTemperature(const timeline::Playback &frame)
+{
+    if (!frame.valid)
+    {
+        if (frameTemperatures)
+            lv_obj_add_flag(frameTemperatures, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    if (!frameTemperatures)
+    {
+        frameTemperatures = lv_label_create(fullscreen);
+        lv_obj_set_style_bg_color(frameTemperatures, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(frameTemperatures, LV_OPA_70, 0);
+        lv_obj_set_style_pad_all(frameTemperatures, 3, 0);
+        lv_obj_set_style_text_font(frameTemperatures, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(frameTemperatures, lv_color_white(), 0);
+        lv_obj_align(frameTemperatures, LV_ALIGN_BOTTOM_MID, 0, -3);
+    }
+    const auto &v = frame.value;
+    char text[64];
+    snprintf(text, sizeof(text), "MAX %.1f   AVG %.1f   MIN %.1f C",
+             v.maxTemperature, v.averageTemperature, v.minTemperature);
+    if (strcmp(text, lv_label_get_text(frameTemperatures)))
+        lv_label_set_text(frameTemperatures, text);
+    lv_obj_clear_flag(frameTemperatures, LV_OBJ_FLAG_HIDDEN);
+}
 
 static void updateGalleryFrame(lv_timer_t *)
 {
@@ -298,6 +349,7 @@ static void updateGalleryFrame(lv_timer_t *)
             memcpy(canvas_fullscreen_buffer, frame->pixels, PreviewBytes);
             if (!fullscreen)
             {
+                lastFrameAt = lv_tick_get();
                 fullscreen = lv_canvas_create(lv_layer_top());
                 lv_canvas_set_buffer(fullscreen, canvas_fullscreen_buffer, PreviewWidth, PreviewHeight, LV_IMG_CF_TRUE_COLOR);
                 lv_obj_center(fullscreen);
@@ -307,6 +359,11 @@ static void updateGalleryFrame(lv_timer_t *)
             }
             lv_obj_invalidate(fullscreen);
             playing = frame->video;
+            if (playing)
+            {
+                nextFrameDelay = frame->playback.delayMs;
+                showFrameTemperature(frame->playback);
+            }
         }
         else if (!frame->full)
         {
@@ -318,10 +375,14 @@ static void updateGalleryFrame(lv_timer_t *)
 
     if (current_state == GALLERY_STATE_FULLSCREEN)
     {
-        if (playing && requestedId < 0 && lv_tick_elaps(lastFrameAt) >= 40)
+        if (playing && requestedId < 0 && lv_tick_elaps(lastFrameAt) >= nextFrameDelay)
         {
             requestedId = image_src_id[centerObject()];
-            lastFrameAt = lv_tick_get();
+            // Keep the recorded clock across ordinary decode/timer jitter.
+            // A long stall starts a fresh interval instead of a burst of frames.
+            lastFrameAt += nextFrameDelay;
+            if (lv_tick_elaps(lastFrameAt) > 250)
+                lastFrameAt = lv_tick_get();
             decoder.submit(requestedId, true, true);
         }
         return;

@@ -62,6 +62,22 @@ class CheckExportTest(unittest.TestCase):
         self.check(line.replace("-0.100000001", "-0.100000002"), a, b)
         self.check(line.replace("0.200000003", ""), a, b)
 
+    def test_registration_coordinates_and_referenced_pixels(self):
+        aligned = (HEAD.rstrip() + ",reference_x,reference_y\n" +
+                   "CAP00218,CAP00173,2,1,-3,4,-7,1,2\n" +
+                   "CAP00218,CAP00173,3,1,4,12,-8,2,2\n")
+        ref = bytearray(76800)
+        struct.pack_into("<2f", ref, (320 + 1) * 4, 4, 12)
+        output = self.check(aligned, RAW, ref, ("--offset", "-1", "1"), True)
+        for text in ("X -1  Y +1", "热点 (2, 2)", "温差（当前减参考） -7.5"):
+            self.assertIn(text, output)
+        for change in ("-8,3,2", "-8,160,2", "-8,2,120", "-8,2", "-8,2.0,2", "-7,2,2"):
+            self.check(aligned.replace("-8,2,2", change), RAW, ref)
+        self.check(aligned.replace(",CAP00173,", ",,"), RAW, ref)
+        self.check(aligned, RAW, ref, ("--offset", "1", "-1"))
+        self.check(flags=("--offset", "0", "0"))
+        self.check(aligned.replace("-7,1,2", "-7,20,2"), RAW, ref)
+
     def test_roi_detects_whole_row_truncation(self):
         half = HEAD + "\n".join(ROWS[:2])
         self.assertIn("--roi", self.check(half, ok=True))

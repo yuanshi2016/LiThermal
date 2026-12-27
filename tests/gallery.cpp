@@ -67,6 +67,7 @@ static void fileTests(const std::string &dir)
         "CAP-0001.jpeg", "CAP+0001.jpeg", "CAP12 34.jpeg", "CAP0000a.jpeg", "cap00000.jpeg",
         "CAP00000.JPG", "CAP00000.JPEG", "CAP00000.jpg", "CAP00000.unknown", "CAP00000.jpeg.tmp",
         "CAP00012.jpeg.bak", "CAP00012.raw.old", "CAP00012.txt", "CAP00012.*", "CAP00012.",
+        "CAP00012.csv", "CAP00012.t.csv.bak", "CAP00012.t.CSV",
         "CAP00000", "CAP00000mjpeg", "CAP999999999999999999999999999999.jpeg",
         "CAP00001." + std::string(240, 'x')};
     for (const auto &file : junk)
@@ -170,7 +171,14 @@ static void fileTests(const std::string &dir)
 
 static void changedFileTests(const std::string &dir)
 {
-    const char *files[] = {"CAP00012.jpeg", "CAP00012.mjpeg", "CAP00012.raw"};
+    createFile("CAP00000.t.csv");
+    assert(readFiles(dir.c_str()) && !getTotalImages() && getLastImageID() == 1);
+    createFile("CAP00000.jpeg");
+    assert(readFiles(dir.c_str()) && !removeCapture(0));
+    checkOldFile("CAP00000.t.csv");
+    removeFile("CAP00000.t.csv");
+    removeFile("CAP00000.jpeg");
+    const char *files[] = {"CAP00012.jpeg", "CAP00012.mjpeg", "CAP00012.raw", "CAP00012.t.csv"};
     for (const auto *path : files)
         createFile(path);
     assert(readFiles(dir.c_str()));
@@ -179,8 +187,11 @@ static void changedFileTests(const std::string &dir)
         // Same name and size, new inode between rendering and confirmation.
         const auto shown = snapshot(12);
         assert(shown.id == 12);
+        const int log = openGalleryTimeline(".", shown);
+        assert(log >= 0 && close(log) == 0);
         createFile("incoming");
         assert(rename("incoming", path) == 0);
+        assert(openGalleryTimeline(".", shown) < 0);
         assert(!deleteGalleryCapture(shown) && getTotalImages() == 1);
         for (const auto *file : files)
             checkOldFile(file);
@@ -200,6 +211,7 @@ static void changedFileTests(const std::string &dir)
     for (const auto *file : files)
         checkOldFile(file);
     assert(removeCapture(12) && getTotalImages() == 0);
+    assert(access("CAP00012.t.csv", F_OK) != 0);
     puts("PASS gallery rejects changed covers and companions and rescans a replacement directory");
 }
 

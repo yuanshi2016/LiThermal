@@ -232,6 +232,51 @@ static void imageControls()
     client.join();
 }
 
+static void scheduledImageControls()
+{
+    CameraWorker worker;
+    CameraEvents events;
+    settingsStorage_t settings{};
+    const auto awaitState = [&](CameraControlState expected) {
+        const auto start = monotonicMs();
+        do
+        {
+            worker.update(1, true, settings, events);
+            if (events.control == expected)
+                return;
+            usleep(1000);
+        } while (monotonicMs() - start < 1200);
+        assert(false);
+    };
+    reply(begin(worker));
+    reply(acceptRequest("GET /ISAPI/Thermal/channels/1/temperatureCorrect"),
+          R"({"TemperatureCorrect":{"streamOverlay":false}})");
+    reply(acceptRequest("PUT /ISAPI/Thermal/channels/1/temperatureCorrect"));
+    reply(acceptRequest("GET /ISAPI/Thermal/channels/1/thermometry/basicParam"),
+          "<Thermometry><displayMaxTemperatureEnabled>false</displayMaxTemperatureEnabled>"
+          "<displayMinTemperatureEnabled>false</displayMinTemperatureEnabled></Thermometry>");
+    reply(acceptRequest("PUT /ISAPI/Thermal/channels/1/thermometry/basicParam"));
+    settings.noiseSpatial = 31;
+    settings.detailStrength = 77;
+    awaitState(CameraControlState::Submitted);
+    pollfd ready{listener, POLLIN, 0};
+    assert(poll(&ready, 1, 100) == 0);
+    settings.noiseMode = settings.detailMode = 2;
+    awaitState(CameraControlState::Pending);
+    std::string request;
+    int peer = acceptRequest("PUT /ISAPI/Image/channels/1/noiseReduce", &request);
+    assert(request.find("<generalLevel>31</generalLevel>") != std::string::npos);
+    reply(peer, {}, false);
+    peer = acceptRequest("PUT /ISAPI/Image/channels/1/DDE", &request);
+    assert(request.find("<enhanceLevel>77</enhanceLevel>") != std::string::npos);
+    reply(peer);
+    awaitState(CameraControlState::Failed);
+    settings.noiseMode = settings.detailMode = 0;
+    awaitState(CameraControlState::Submitted);
+    assert(poll(&ready, 1, 150) == 0);
+    assert(worker.stop());
+}
+
 static void deadline(bool temperature)
 {
     std::atomic<bool> done{false};
@@ -411,6 +456,8 @@ int main()
     puts("PASS simultaneous control, temperature and RAW requests, freeze and session cancellation");
     imageControls();
     puts("PASS DNR and DDE XML, range checks and rejected HTTP submissions");
+    scheduledImageControls();
+    puts("PASS worker leaves optional image controls untouched by default and surfaces HTTP failures");
     deadline(true);
     deadline(false);
     puts("PASS request deadlines cover trickled response headers and bodies");

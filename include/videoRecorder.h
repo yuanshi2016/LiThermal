@@ -1,8 +1,9 @@
 #pragma once
 #include "videoCodec.h"
 #include "utils/mediaFile.h"
+#include "utils/recordingTimeline.h"
+#include <array>
 #include <condition_variable>
-#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -22,29 +23,37 @@ public:
 
     void start();
     void watchStorage(const char *directory);
-    bool requestStart(const CaptureTarget &target);
+    bool requestStart(const CaptureTarget &target, uint32_t session = 0);
+    void setTemperature(const TemperatureSample &sample);
     void submit(const VideoCodec &codec, uint64_t receivedMs = 0);
     void requestStop(bool disconnected = false);
     // Read both values under the same lock. A draining writer is still busy
     // even when the reason for stopping is already known.
-    RecordState poll(RecordState *stoppingError = nullptr, StorageInfo *storage = nullptr);
+    RecordState poll(RecordState *stoppingError = nullptr, StorageInfo *storage = nullptr,
+                     bool *timelineError = nullptr);
     bool shutdown();
 
 private:
     struct Packet
     {
         EncodedFrame frame;
-        uint64_t receivedMs; // Monotonic decode time, distinct from delayed disk write time.
+        timeline::Moment moment;
     };
     std::thread writer, monitor;
     std::mutex mutex;
     std::condition_variable wake, refresh;
-    std::deque<Packet> queue;
+    // The head stays reserved until the writer has released that packet.
+    // Neither pushing nor draining needs another C++ heap allocation.
+    std::array<Packet, MaxFrames> queue{};
     CaptureTarget target;
     std::string watchedDirectory;
     StorageInfo space;
+    std::array<TemperatureSample, 4> readings{};
+    size_t latest = 0;
+    uint32_t recordingSession = 0;
+    bool unreportedTimelineError = false;
     uint64_t rateStart = 0, lastPacketMs = 0, windowBytes = 0, bytesPerSecond = 0;
-    size_t outstanding = 0, bytes = 0;
+    size_t head = 0, outstanding = 0, bytes = 0;
     bool first = true, quitting = false, unreportedError = false;
     RecordState state = RecordState::Idle;
     RecordState finishAs = RecordState::Saved;

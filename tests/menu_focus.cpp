@@ -15,7 +15,7 @@
 
 static uint32_t ticks = 1;
 extern "C" uint32_t custom_tick_get() { return ticks; }
-static unsigned photos, resets, calibrations, saves;
+static unsigned photos, resets, calibrations, saves, peakResets;
 settingsStorage_t globalSettings{};
 CameraWorker cameraWorker;
 void CameraWorker::requestSettingsSave(const settingsStorage_t &) { ++saves; }
@@ -23,6 +23,7 @@ void CameraWorker::requestCalibration() { ++calibrations; }
 void settings_default() { ++resets; }
 void camera_take_photo_from_stream() { ++photos; }
 void camera_ui_update() {}
+void camera_reset_peak() { ++peakResets; }
 void camera_record_toggle_dump_stream() { assert(false); }
 bool camera_media_busy() { return false; }
 void camera_notice(const char *) { assert(false); }
@@ -374,6 +375,46 @@ static void checkGallery()
     assert(stopGallery());
 }
 
+static void checkTools()
+{
+    const unsigned written = saves, taken = photos;
+    globalSettings.highLimitC = 70;
+    globalSettings.lowLimitC = 0;
+    globalSettings.imageBrightness = 50;
+    globalSettings.imageContrast = 50;
+    openMenu();
+    key(2);
+    checkGroup(MODE_DEVICE_TOOLS, 0);
+    enter();
+    enter();
+    rotate(6);
+    assert(globalSettings.imageBrightness == 50 && !device::coversPreview());
+    key(1);
+    assert(saves == written && globalSettings.imageBrightness == 50 && device::coversPreview());
+    enter();
+    rotate(5);
+    enter();
+    assert(saves == written + 1 && globalSettings.imageBrightness == 55);
+    key(1);
+    rotate(2);
+    enter();
+    rotate(-1);
+    enter();
+    assert(peakResets == 1 && saves == written + 1);
+    key(2);
+    checkGroup(MODE_MAINPAGE, 0);
+    openMenu();
+    holdEncoder();
+    key(2);
+    releaseEncoder();
+    assert(device::coversPreview());
+    events[1] = events[2] = events[3] = true;
+    pollControls(nullptr);
+    checkGroup(MODE_MAINPAGE, 0);
+    assert(taken == photos && saves == written + 1);
+    puts("PASS F3 tools entry, live adjustment, commit, reset, undo and held Enter isolation");
+}
+
 int main()
 {
     char path[] = "/tmp/lithermal-menu-XXXXXX";
@@ -401,6 +442,7 @@ int main()
     lv_indev_set_group(encoderInput, group);
     checkMenus();
     checkGallery();
+    checkTools();
     advance(1200);
     pollControls(nullptr);
     advance(1200);

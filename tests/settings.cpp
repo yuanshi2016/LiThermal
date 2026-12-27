@@ -54,6 +54,42 @@ int main()
     assert(stat(current, &after) == 0 && before.st_ino == after.st_ino);
     puts("PASS legacy load, migration, backward prefix and unchanged settings do not rewrite");
 
+    assert(!globalSettings.noiseMode && !globalSettings.detailMode &&
+           globalSettings.noiseSpatial == 50 && globalSettings.detailStrength == 50 &&
+           globalSettings.imageBrightness == 50 && globalSettings.imageContrast == 50 &&
+           !globalSettings.enableHighAlarm && !globalSettings.enableLowAlarm &&
+           !globalSettings.showPeak && !globalSettings.recordTemperature);
+    // The fixtures are independently checksummed versioned records.
+    auto prior = legacy;
+    const uint32_t v1[] = {0x5354494c, 1, 0, 0xe9f4d08};
+    prior.append(reinterpret_cast<const char *>(v1), sizeof(v1));
+    put(current, prior);
+    settings_load();
+    assert(settings_source() == SettingsSource::Legacy && globalSettings.brightness == 222);
+    assert(globalSettings.highLimitC == 70 && globalSettings.lowLimitC == 0);
+    assert(settings_write(globalSettings) && bytes(current) == published);
+    auto extended = globalSettings;
+    extended.noiseMode = 3;
+    extended.noiseTemporal = 88;
+    extended.detailMode = 2;
+    extended.imageBrightness = 94;
+    extended.enableLowAlarm = extended.recordTemperature = 1;
+    extended.lowLimitC = -13;
+    assert(settings_write(extended));
+    settings_load();
+    assert(settings_source() == SettingsSource::Loaded && !memcmp(&globalSettings, &extended, sizeof(extended)));
+    extended.highLimitC = -13;
+    assert(!settings_write(extended));
+    extended.highLimitC = 23;
+    extended.imageContrast = 101;
+    assert(!settings_write(extended));
+    extended.imageContrast = 60;
+    extended.detailMode = 3;
+    assert(!settings_valid(extended));
+    put(current, published);
+    assert(bytes(backup) == published);
+    puts("PASS versioned migration, neutral defaults, alarm limits and extended settings");
+
     for (size_t i = 0; i < sizeof(old) / 4; ++i)
     {
         std::string bad = legacy;

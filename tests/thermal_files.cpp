@@ -193,9 +193,9 @@ struct Photos
         assert(loadMap(directory, shown, *current));
         assert(loadMap(directory, reference, *baseline));
     }
-    bool compare(std::string &path, Rect region = selection) const
+    bool compare(std::string &path, Rect region = selection, int dx = 0, int dy = 0) const
     {
-        return exportCsv(directory, shown, *current, region, &reference, baseline.get(), path);
+        return exportCsv(directory, shown, *current, region, &reference, baseline.get(), path, dx, dy);
     }
 };
 
@@ -236,6 +236,40 @@ static void fieldsAndCollisions()
     assert(readFiles(directory) && getTotalImages() == 2 && getLastImageID() == 0);
     assert(unlink(output.c_str()) == 0 && unlink(first) == 0 && unlink(linkName) == 0);
     puts("PASS CSV coordinates, signed deltas, empty fields, map pairing and collision handling");
+}
+
+static void shiftedReference()
+{
+    Photos p;
+    std::string path;
+    assert(!exportCsv(directory, p.shown, *p.current, selection, nullptr, nullptr, path, 1, 0));
+    for (const int offset : {INT_MIN, INT_MAX})
+    {
+        assert(!p.compare(path, selection, offset, 0) && path.empty());
+        assert(!p.compare(path, selection, 0, offset) && path.empty());
+    }
+    assert(!p.compare(path, full, 1, 0));
+    assert(!p.compare(path, full, 0, -1));
+    assert(!p.compare(path, {157, 117, 3, 3}, 1, 1));
+    assert(!p.compare(path, {1, 1, 3, 3}, -2, -2));
+    assert(access(first, F_OK) != 0);
+
+    const auto shifted = header.substr(0, header.size() - 2) + ",reference_x,reference_y\r\n";
+    assert(p.compare(path, selection, 1, -2));
+    assert(contents(first) == shifted + "CAP00042,CAP99999,3,5,18.25,19.5,-1.25,4,3\r\n"
+                                       "CAP00042,CAP99999,4,5,18.5,21.25,-2.75,5,3\r\n"
+                                       "CAP00042,CAP99999,5,5,18.75,18.5,0.25,6,3\r\n");
+    assert(unlink(first) == 0);
+    assert(p.compare(path, {159, 0, 1, 1}, -1, 1));
+    assert(contents(first) == shifted + "CAP00042,CAP99999,159,0,59.75,60.5,-0.75,158,1\r\n");
+    assert(unlink(first) == 0);
+    assert(p.compare(path, {0, 1, Width, Height - 1}, 0, -1));
+    const auto csv = contents(first);
+    assert(csv.find(shifted) == 0);
+    assert(std::count(csv.begin(), csv.end(), '\n') == 1 + Width * (Height - 1));
+    assert(csv.find("CAP00042,CAP99999,159,119,0.25,-0.75,1,159,118\r\n") != std::string::npos);
+    assert(unlink(first) == 0);
+    puts("PASS shifted reference coordinates, signed deltas and strict whole-ROI bounds");
 }
 
 // The kernel accepted the last bytes, but control has not yet returned to
@@ -370,6 +404,7 @@ int main()
     save(referenceRaw, plane(true));
     loading();
     fieldsAndCollisions();
+    shiftedReference();
     changedDuringWrite();
     interrupted();
     // First use creates ThermalCSV and changes DCIM itself. The scanner

@@ -1,5 +1,4 @@
 #include "thermalReview.h"
-#include "thermalPanel.h"
 #include "utils/thermalFiles.h"
 #include "my_main.h"
 #include <new>
@@ -50,8 +49,8 @@ void Review::present(lv_obj_t *canvas, const GalleryCapture &shown, PhotoPtr pho
 
 void Review::openPanel()
 {
-    panelOpen(lv_layer_top(), current->data, current->source.id, region,
-              reference ? &reference->data : nullptr, reference ? reference->source.id : -1);
+    panelOpenRegions(lv_layer_top(), current->data, current->source.id, regions,
+                     reference ? &reference->data : nullptr, reference ? reference->source.id : -1);
     opened = true;
 }
 
@@ -59,7 +58,7 @@ void Review::closePanel()
 {
     if (opened)
     {
-        region = panelRegion();
+        regions = panelRegions();
         panelClose();
         opened = false;
     }
@@ -130,6 +129,7 @@ void Review::save(const char *directory)
     // The UI may move the rectangle, close the panel or replace its reference
     // while this immutable snapshot is being saved.
     const auto roi = panelRegion();
+    const auto shift = panelShift();
     auto image = current;
     auto base = panelComparing() ? reference : nullptr;
     savedFile.clear();
@@ -146,11 +146,12 @@ void Review::save(const char *directory)
     }
     try
     {
-        writer = std::thread([this, path = std::string(directory), image, roi, base] {
+        writer = std::thread([this, path = std::string(directory), image, roi, base, shift] {
             try
             {
                 if (!exportCsv(path.c_str(), image->source, image->data, roi,
-                               base ? &base->source : nullptr, base ? &base->data : nullptr, savedFile))
+                               base ? &base->source : nullptr, base ? &base->data : nullptr,
+                               savedFile, shift.x, shift.y))
                     savedFile.clear();
             }
             catch (const std::bad_alloc &)

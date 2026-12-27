@@ -23,6 +23,7 @@ struct CameraEvents
     // Independent completions may arrive between two UI ticks.
     bool photoSaved = false;
     bool photoFailed = false;
+    bool photoOutOfMemory = false;
     bool settingsFailed = false;
     bool calibrationFailed = false;
     StorageError photoError = StorageError::None;
@@ -68,13 +69,22 @@ private:
     uint32_t intervalMs = 0;
     void sample();
 
+    // A mode and its active levels are submitted in the same PUT.
+    struct ControlValue
+    {
+        uint32_t value = 0, level = 0, temporal = 0;
+        bool operator==(const ControlValue &other) const
+        {
+            return value == other.value && level == other.level && temporal == other.temporal;
+        }
+    };
     struct Option
     {
-        int value = 0;
+        ControlValue wanted{};
         uint64_t nextAttempt = 0;
-        CameraControlState state = CameraControlState::Pending;
+        CameraControlState state = CameraControlState::Idle;
     };
-    Option palette, center, cursors;
+    Option palette, center, cursors, noise, detail;
     bool calibrate = false;
     CameraControlState controlState() const;
     void control();

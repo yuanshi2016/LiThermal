@@ -22,6 +22,14 @@ typedef struct settingsStorage_t
     uint32_t useBlackFlashBang;
     uint32_t use4117Cursors;
     uint32_t __tail;
+
+    // v2. A zero mode leaves the camera setting untouched.
+    uint32_t noiseMode, noiseSpatial, noiseTemporal;
+    uint32_t detailMode, detailStrength;
+    uint32_t imageBrightness, imageContrast; // Preview only, neutral at 50.
+    uint32_t enableHighAlarm, enableLowAlarm, showPeak;
+    int32_t highLimitC, lowLimitC;
+    uint32_t recordTemperature;
 } settingsStorage_t;
 extern settingsStorage_t globalSettings;
 #define GRAPH_DATA_SOURCE_MAX 0

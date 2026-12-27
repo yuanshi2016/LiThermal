@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <new>
 #include <unistd.h>
 
 // Bind the muxer to the original O_EXCL descriptor. Opening the pathname a
@@ -43,26 +44,42 @@ bool RecordingFile::attachOutput()
     return true;
 }
 
-bool RecordingFile::open(const CaptureTarget &base, EncodedFrame first)
+bool RecordingFile::open(const CaptureTarget &base, EncodedFrame first, const timeline::Moment &moment)
 {
     auto *packet = first.packet.get();
     if (output || sink.fd >= 0)
         return false;
     failure = StorageError::IO;
     space = {};
+    timelineEnabled = moment.session != 0;
     if (base.empty() || !packet || !packet->data || packet->size <= 0 || !first.params ||
         first.params->codec_id != AV_CODEC_ID_MJPEG)
         return false;
-    target = base;
-    failure = target.prepare(static_cast<uint64_t>(packet->size) * 2, &space);
+    // Prepare every name before creating files. In particular, finishing or
+    // rolling back a clip must not allocate path strings under memory pressure.
+    try
+    {
+        target = base;
+        failure = target.prepare(static_cast<uint64_t>(packet->size) * 2, &space);
+        if (failure == StorageError::None)
+        {
+            videoName = target.leaf(".mjpeg");
+            coverName = target.leaf(".jpeg");
+            rawName = target.leaf(".raw");
+            if (!timelineEnabled)
+                timelineName = target.leaf(RecordingTimelineSuffix);
+        }
+    }
+    catch (const std::bad_alloc &)
+    {
+        failure = StorageError::IO;
+    }
     if (failure != StorageError::None)
     {
         target = {};
         return false;
     }
     sourceTimeBase = first.timeBase;
-    videoName = target.leaf(".mjpeg");
-    coverName = target.leaf(".jpeg");
     const int dir = target.directoryFd();
     sink.fd = openat(dir, videoName.c_str(), O_RDWR | O_APPEND | O_EXCL | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (sink.fd < 0)
@@ -93,10 +110,17 @@ bool RecordingFile::open(const CaptureTarget &base, EncodedFrame first)
         {
             coverBytes = packet->size;
             space.availableBytes -= coverBytes;
-            if (syncStorage(dir, failure, true) && target.current() && target.absent(".raw") &&
+            if (syncStorage(dir, failure, true) && target.current() && companionsAbsent() &&
                 video.matches(dir, videoName) && mediaBytesMatch(sink.fd, 0, packet->data, packet->size) &&
                 cover.verify(dir, coverName, packet->data, packet->size))
+            {
+                // The optional log starts only after a usable video and cover
+                // exist. Failure of this companion never rolls back the clip.
+                if (timelineEnabled && (!log.open(target) ||
+                    !log.append(moment, packet->data, packet->size, space.availableBytes)))
+                    timelineFailed = true;
                 return true;
+            }
         }
         if (failure == StorageError::None)
             failure = StorageError::Changed;
@@ -109,6 +133,16 @@ bool RecordingFile::open(const CaptureTarget &base, EncodedFrame first)
     return false;
 }
 
+bool RecordingFile::companionsAbsent() const
+{
+    const auto absent = [this](const std::string &name) {
+        struct stat info;
+        return fstatat(target.directoryFd(), name.c_str(), &info, AT_SYMLINK_NOFOLLOW) < 0 &&
+               errno == ENOENT;
+    };
+    return absent(rawName) && (timelineEnabled || absent(timelineName));
+}
+
 bool RecordingFile::canAppend(int size)
 {
     // Debit admitted payloads between actual filesystem samples. Always probe
@@ -117,11 +151,12 @@ bool RecordingFile::canAppend(int size)
     const auto need = StorageReserveBytes + static_cast<uint64_t>(size) * (coverBytes ? 1 : 2);
     if (monotonicMs() - space.checkedMs >= 1000 || space.availableBytes < need)
     {
-        if (!target.current() || !target.absent(".raw"))
+        if (!target.current() || !companionsAbsent())
             failure = StorageError::Changed;
         else
         {
             space = storageInfo(dir);
+            space.availableBytes -= std::min<uint64_t>(space.availableBytes, log.pendingBytes());
             failure = space.error;
             if (failure == StorageError::None && space.availableBytes < need)
                 failure = StorageError::Full;
@@ -132,7 +167,7 @@ bool RecordingFile::canAppend(int size)
     return failure == StorageError::None;
 }
 
-bool RecordingFile::write(const EncodedFrame &frame)
+bool RecordingFile::write(const EncodedFrame &frame, const timeline::Moment &moment)
 {
     auto *packet = frame.packet.get();
     if (!headerWritten || packetFailed || !packet || !packet->data || packet->size <= 0)
@@ -171,6 +206,8 @@ bool RecordingFile::write(const EncodedFrame &frame)
     }
     completeBytes = position;
     space.availableBytes -= accepted;
+    if (log.active() && !log.append(moment, packet->data, packet->size, space.availableBytes))
+        timelineFailed = true;
     return true;
 }
 
@@ -245,7 +282,18 @@ bool RecordingFile::closeFile(const AVPacket *rollback)
             failure = storageError(errno);
             ok = false;
         }
-        if (!rollback && ok && (!target.current() || !target.absent(".raw") ||
+        if (log.active())
+        {
+            if (!ok || rollback || !target.current() || !video.matches(dir, videoName) ||
+                !cover.matches(dir, coverName))
+            {
+                log.abandon();
+                timelineFailed = true;
+            }
+            else if (!log.finish())
+                timelineFailed = true;
+        }
+        if (!rollback && ok && (!target.current() || !companionsAbsent() ||
                                !video.matches(dir, videoName) || !cover.matches(dir, coverName)))
         {
             failure = StorageError::Changed;

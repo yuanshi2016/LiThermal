@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <unistd.h>
 
 template <typename F>
@@ -18,17 +20,34 @@ static void waitFor(F ready)
     }
 }
 
-enum class Operation { None, Raw, Jpeg, Settings, Palette, Center, Cursors, Calibration };
+enum class Operation { None, Raw, Jpeg, Settings, Palette, Center, Cursors, Noise, Detail, Calibration };
 enum class Role { Unassigned, Sample, Control, Save };
 static std::atomic<Operation> blocked{Operation::None}, waiting{Operation::None};
 static std::atomic<unsigned> reads{0}, allowed{UINT32_MAX}, waitingRead{0};
 static std::atomic<unsigned> palettes{0}, centers{0}, cursors{0}, rawPhotos{0}, jpegs{0};
+static std::atomic<unsigned> noiseWrites{0}, detailWrites{0};
+static std::atomic<int> noiseMode{-1}, spatial{-1}, temporal{-1}, detailLevel{-1};
+static std::atomic<bool> detailEnabled{false}, failNoise{false};
 static std::atomic<unsigned> brightness{0};
 static std::atomic<int> lastPalette{-1};
 static std::atomic<TemperatureState> state{TemperatureState::Valid};
 static uint64_t firstAttempt, retry;
 static thread_local CameraUtils *owner;
 static thread_local Role role;
+static std::atomic<bool> refuseJpegBuffer{false};
+
+// Fail the encoder's first vector growth on the actual worker, leaving the
+// UI snapshot and worker startup intact.
+void *operator new(size_t n)
+{
+    if (role == Role::Save && n >= 256 && refuseJpegBuffer.exchange(false))
+        throw std::bad_alloc();
+    if (auto memory = std::malloc(n ? n : 1))
+        return memory;
+    throw std::bad_alloc();
+}
+__attribute__((noinline)) void operator delete(void *p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete(void *p, size_t) noexcept { std::free(p); }
 
 static void checkRole(Role expected)
 {
@@ -69,6 +88,26 @@ bool CameraUtils::setCenterMeasure(bool) { assert(this == owner); ++centers; sta
 bool CameraUtils::set4117Cursor(bool, bool) { assert(this == owner); ++cursors; stall(Operation::Cursors); return true; }
 bool CameraUtils::calibrateManually() { assert(this == owner); stall(Operation::Calibration); return false; }
 
+bool CameraUtils::setDigitalNoiceReduce(int mode, int frame, int interFrame)
+{
+    assert(this == owner);
+    noiseMode = mode;
+    spatial = frame;
+    temporal = interFrame;
+    ++noiseWrites;
+    stall(Operation::Noise);
+    return !failNoise;
+}
+bool CameraUtils::setDigitalDetailEnhancement(bool enabled, int level)
+{
+    assert(this == owner);
+    detailEnabled = enabled;
+    detailLevel = level;
+    ++detailWrites;
+    stall(Operation::Detail);
+    return true;
+}
+
 TemperatureSample CameraUtils::getTemperature()
 {
     assert(this == owner);
@@ -93,6 +132,8 @@ TemperatureSample CameraUtils::getTemperature()
 bool CameraUtils::readJpegWithExtra(const CaptureTarget &target, StorageError *error)
 {
     assert(this == owner && error);
+    if (target.base == "no-memory")
+        throw std::bad_alloc();
     ++rawPhotos;
     stall(Operation::Raw);
     if (target.base == "full")
@@ -104,6 +145,8 @@ bool CameraUtils::readJpegWithExtra(const CaptureTarget &target, StorageError *e
 }
 bool writePhoto(const CaptureTarget &target, const void *data, size_t size, StorageError *error)
 {
+    if (target.base == "no-memory")
+        throw std::bad_alloc();
     auto bytes = static_cast<const uint8_t *>(data);
     assert(target.base == "screen" && error && size > 4 && bytes[0] == 0xff && bytes[1] == 0xd8);
     ++jpegs;
@@ -173,6 +216,21 @@ int main()
     usleep(150000);
     assert(reads == paused);
     puts("PASS remote-only idle, chart rates, independent configuration retries");
+
+    for (auto flag : {&settings.enableHighAlarm, &settings.enableLowAlarm, &settings.showPeak})
+    {
+        *flag = 1;
+        checkInterval(6, 100, 250); // No graph, module-side cursors only.
+        assert(poll(false).state == TemperatureState::Idle);
+        *flag = 0;
+        assert(poll().state == TemperatureState::Idle);
+    }
+    settings.showPeak = settings.enableGraph = 1;
+    checkInterval(6, 100, 250);
+    checkInterval(0, 40, 100);
+    settings.showPeak = settings.enableGraph = 0;
+    assert(poll().state == TemperatureState::Idle);
+    puts("PASS high alarm, low alarm and peak independently request 100 ms, fast graph keeps 40 ms");
 
     settings.use4117Cursors = 0;
     fresh();
@@ -357,6 +415,19 @@ int main()
         assert(events.photoError == (op == Operation::Settings ? StorageError::IO : StorageError::None));
     }
     assert(rawPhotos == 1 && jpegs == 1);
+    for (unsigned bytes : {0u, unsigned(PreviewBytes)})
+    {
+        assert(worker.capture("no-memory", std::vector<uint8_t>(bytes)));
+        waitFor([&] { return !worker.capturePending(); });
+        poll();
+        assert(events.photoFailed && events.photoOutOfMemory && !events.photoSaved);
+    }
+    refuseJpegBuffer = true;
+    assert(worker.capture("screen", std::vector<uint8_t>(PreviewBytes)));
+    waitFor([&] { return !worker.capturePending(); });
+    poll();
+    assert(events.photoFailed && events.photoOutOfMemory && !refuseJpegBuffer && jpegs == 1);
+    puts("PASS RAW and JPEG allocation failures are reported without stopping the worker");
     assert(worker.capture("full", {}));
     waitFor([&] { return !worker.capturePending(); });
     poll();
@@ -384,6 +455,53 @@ int main()
     puts("PASS shutdown rejects new work, drains queued photo and reports pending settings failure");
     worker.start();
     assert(poll(false).state == TemperatureState::Idle && !events.sampling.requests);
+    submitted();
+    assert(!noiseWrites && !detailWrites);
+
+    settings.noiseMode = settings.detailMode = 1;
+    submitted();
+    assert(noiseWrites == 1 && noiseMode == IR_DNR_MODE_CLOSE && !detailEnabled && detailWrites == 1);
+    settings.noiseSpatial = 37;
+    settings.noiseTemporal = 12;
+    settings.detailStrength = 89;
+    poll();
+    assert(events.control == CameraControlState::Submitted);
+    failNoise = true;
+    settings.noiseMode = settings.detailMode = 2;
+    waitFor([&] { poll(); return events.control == CameraControlState::Failed && detailWrites == 2; });
+    assert(detailEnabled && detailLevel == 89 && noiseWrites == 2);
+    assert(noiseMode == IR_DNR_MODE_GENERAL && spatial == 37 && temporal == 0);
+    settings.noiseTemporal = 18;
+    blocked = Operation::Noise;
+    failNoise = false;
+    waitFor([&] { poll(); return waiting == Operation::Noise && events.control == CameraControlState::Retrying; });
+    stillFresh();
+    blocked = Operation::None;
+    submitted();
+    assert(noiseWrites == 3 && detailWrites == 2 && temporal == 0);
+    settings.noiseMode = 3;
+    settings.detailMode = 0;
+    submitted();
+    assert(noiseMode == IR_DNR_MODE_ADVANCED && spatial == 37 && temporal == 18);
+    assert(noiseWrites == 4 && detailWrites == 2);
+    ++id;
+    submitted();
+    assert(noiseWrites == 5 && detailWrites == 2);
+    blocked = Operation::Noise;
+    settings.noiseTemporal = 100;
+    poll();
+    waitFor([] { return waiting == Operation::Noise; });
+    assert(temporal == 100 && noiseWrites == 6);
+    // The old failure cannot re-enable retries after "leave unchanged".
+    failNoise = true;
+    settings.noiseMode = 0;
+    submitted();
+    blocked = Operation::None;
+    waitFor([] { return waiting == Operation::None; });
+    settings.detailMode = 2;
+    submitted();
+    assert(noiseWrites == 6 && detailWrites == 3 && detailLevel == 89);
     assert(worker.stop());
+    puts("PASS optional DNR and DDE mode mapping, independent retry, inactive levels, reapply and opt-out");
     return 0;
 }

@@ -198,7 +198,8 @@ StorageError CaptureTarget::prepare(uint64_t required, StorageInfo *space)
         return StorageError::IO;
     if (!folder && !pin(openStorageDirectory(parentName(base).c_str())))
         return storageError(errno);
-    if (!current() || !absent(".jpeg") || !absent(".mjpeg") || !absent(".raw"))
+    if (!current() || !absent(".jpeg") || !absent(".mjpeg") || !absent(".raw") ||
+        !absent(RecordingTimelineSuffix))
         return StorageError::Changed;
     const auto info = storageInfo(directoryFd());
     if (space)
@@ -341,7 +342,8 @@ static StorageError savePhoto(CaptureTarget target, const void *jpeg, size_t siz
         return error;
     if (target.current() && writeMediaPart(dir, jpegName, jpeg, size, jpegId, error) &&
         syncStorage(dir, error, true) && target.current() &&
-        target.absent(".mjpeg") && (raw ? rawId.verify(dir, rawName, raw->data(), raw->size()) :
+        target.absent(".mjpeg") && target.absent(RecordingTimelineSuffix) &&
+        (raw ? rawId.verify(dir, rawName, raw->data(), raw->size()) :
                                         target.absent(".raw")) &&
         jpegId.verify(dir, jpegName, jpeg, size))
         return StorageError::None;

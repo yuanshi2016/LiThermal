@@ -22,7 +22,7 @@ const char *allocateNewFilename();
 // Only the handful of displayed cards keep file metadata. Never delete by ID alone.
 struct GalleryCapture
 {
-    enum Part { Raw, Video, Cover, Count };
+    enum Part { Raw, Timeline, Video, Cover, Count };
     int id = -1;
     struct stat files[Count]{};
     dev_t directoryDevice = 0;
@@ -33,6 +33,7 @@ struct GalleryCapture
         return directoryDevice == other.directoryDevice && directoryInode == other.directoryInode;
     }
     bool sameGroup(const GalleryCapture &other) const;
+    bool sameVideo(const GalleryCapture &other) const;
     // Pins the verified JPEG + RAW group's parent. The caller must close it.
     int openPhotoDirectory(const char *directory) const;
 };
@@ -42,6 +43,7 @@ int openGalleryMedia(const char *directory, int id, bool fullscreen, GalleryCapt
 // Worker-safe checks for unchanged JPEG + RAW photos without a video companion.
 // The caller owns the read-only descriptor and must close it.
 int openGalleryRaw(const char *directory, const GalleryCapture &shown);
+int openGalleryTimeline(const char *directory, const GalleryCapture &shown);
 bool galleryCaptureMatches(const char *directory, const GalleryCapture &shown);
 bool deleteGalleryCapture(const GalleryCapture &shown);
 

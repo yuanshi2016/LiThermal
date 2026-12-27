@@ -1,5 +1,7 @@
 #include "my_main.h"
 #include "cameraConfig.h"
+#include "deviceTools.h"
+#include "thermalMonitor.h"
 #include "lottie_rec.h"
 #include "runtimeStats.h"
 #include <cstdio>
@@ -8,6 +10,7 @@
 static_assert(sizeof(lv_color_t) == 4, "The camera preview uses BGRA pixels");
 TemperatureSample uiTemperature;
 static VideoStatus video{};
+static bool logRecording;
 static lv_img_dsc_t image{};
 static lv_obj_t *preview, *statusLabel, *recDot, *recAnimation;
 
@@ -35,7 +38,7 @@ struct Notice
         }
     }
 };
-static Notice notice{}, recordingNotice{};
+static Notice notice{}, recordingNotice{}, timelineNotice{};
 
 static lv_obj_t *makeLabel(lv_obj_t *parent, lv_align_t align, int y)
 {
@@ -49,7 +52,9 @@ static lv_obj_t *makeLabel(lv_obj_t *parent, lv_align_t align, int y)
 }
 
 
-static lv_obj_t *controlLabel, *storageLabel;
+static lv_obj_t *controlLabel, *storageLabel, *alarmLabel, *peakLabel;
+static ThermalMonitor monitor;
+void camera_reset_peak() { monitor.resetPeak(); }
 static CameraControlState controlState = CameraControlState::Idle;
 
 static lv_obj_t *indicator(lv_align_t alignment, int x)
@@ -88,24 +93,10 @@ static const char *photoError(StorageError error)
 static void updateIndicators(const CameraEvents &events, bool live, uint64_t now)
 {
     static uint64_t pendingSince;
-    static bool failed;
-    static uint64_t submittedUntil;
     if (events.control != controlState)
     {
         controlState = events.control;
-        if (controlState == CameraControlState::Idle || controlState == CameraControlState::Pending)
-        {
-            pendingSince = now;
-            submittedUntil = 0;
-            failed = false;
-        }
-        if (controlState == CameraControlState::Failed || controlState == CameraControlState::Retrying)
-            failed = true;
-        if (controlState == CameraControlState::Submitted && failed)
-        {
-            submittedUntil = now + 1800;
-            failed = false;
-        }
+        pendingSince = now;
     }
     const char *control = "";
     if (live && video.session)
@@ -116,10 +107,20 @@ static void updateIndicators(const CameraEvents &events, bool live, uint64_t now
             control = "CFG RETRY";
         else if (controlState == CameraControlState::Pending && now - pendingSince > 500)
             control = "CFG PENDING";
-        else if (now < submittedUntil)
-            control = "CFG SENT";
     }
     indicate(controlLabel, control);
+
+    const char *warning = "";
+    char peak[36]{};
+    if (live)
+    {
+        if (monitor.high() || monitor.low())
+            warning = monitor.high() && monitor.low() ? "HIGH + LOW" : monitor.high() ? "HIGH TEMP" : "LOW TEMP";
+        if (monitor.hasPeak())
+            snprintf(peak, sizeof(peak), "PEAK %.1f °C", double(monitor.peak()));
+    }
+    indicate(alarmLabel, warning);
+    indicate(peakLabel, peak);
 
     const auto &space = video.storage;
     char text[32]{};
@@ -157,6 +158,7 @@ void camera_ui_init()
     statusLabel = makeLabel(lv_layer_top(), LV_ALIGN_BOTTOM_MID, -3);
     notice.label = makeLabel(lv_layer_sys(), LV_ALIGN_CENTER, 0);
     recordingNotice.label = makeLabel(lv_layer_sys(), LV_ALIGN_CENTER, -30);
+    timelineNotice.label = makeLabel(lv_layer_sys(), LV_ALIGN_CENTER, 30);
     recDot = lv_obj_create(lv_layer_top());
     lv_obj_set_size(recDot, 9, 9);
     lv_obj_align(recDot, LV_ALIGN_TOP_RIGHT, -8, 8);
@@ -166,6 +168,12 @@ void camera_ui_init()
     lv_obj_add_flag(recDot, LV_OBJ_FLAG_HIDDEN);
     controlLabel = indicator(LV_ALIGN_TOP_LEFT, 4);
     storageLabel = indicator(LV_ALIGN_TOP_RIGHT, -21);
+    alarmLabel = indicator(LV_ALIGN_TOP_MID, 0);
+    lv_obj_set_y(alarmLabel, 26);
+    lv_obj_set_style_bg_color(alarmLabel, lv_color_hex(0xa72e22), 0);
+    lv_obj_set_style_text_color(alarmLabel, lv_color_white(), 0);
+    peakLabel = indicator(LV_ALIGN_TOP_MID, 0);
+    lv_obj_set_style_text_color(peakLabel, lv_color_hex(0x8cead5), 0);
 }
 
 void camera_notice(const char *text)
@@ -235,7 +243,10 @@ void camera_ui_update()
 {
     static bool covered;
     static uint64_t visibleAt;
-    const bool hidePreview = galleryCoversPreview();
+    unsigned brightness, contrast;
+    device::previewTone(globalSettings, brightness, contrast);
+    videoPlayer.setPreviewTone(brightness, contrast);
+    const bool hidePreview = galleryCoversPreview() || device::coversPreview();
     if (covered != hidePreview)
     {
         covered = hidePreview;
@@ -263,6 +274,7 @@ void camera_ui_update()
         lv_obj_add_flag(preview, LV_OBJ_FLAG_HIDDEN);
 
     notice.expire(now);
+    timelineNotice.expire(now);
     if (video.stoppingError == RecordState::Idle)
         recordingNotice.expire(now);
 
@@ -273,20 +285,31 @@ void camera_ui_update()
     const bool gap = video.session && video.session == previous.session &&
                      video.continuousSinceMs != previous.continuousSinceMs;
     const auto previousTemperature = uiTemperature;
-    uiTemperature = cameraWorker.update(video.session, live && fresh && !gap, globalSettings, events);
+    // Latch the setting at Start. Opening a menu must not interrupt a clip.
+    if (video.recording != RecordState::Starting && video.recording != RecordState::Recording)
+        logRecording = false;
+    uiTemperature = cameraWorker.update(video.session, live && fresh && !gap, globalSettings, events, logRecording);
+    if (logRecording)
+        videoPlayer.setTemperature(events.recordingSample);
     if (gap || !fresh || (uiTemperature.state != TemperatureState::Idle &&
                           uiTemperature.receivedMs < video.continuousSinceMs))
         uiTemperature = {};
     if (uiTemperature.state == TemperatureState::Valid &&
         (previousTemperature.state != TemperatureState::Valid || previousTemperature.session != video.session))
         traceEvent("Temperature valid");
+    monitor.update(uiTemperature, video.session, monotonicMs(), globalSettings);
     updateIndicators(events, live, now);
+    if (video.timelineError)
+    {
+        logRecording = false;
+        timelineNotice.show("TEMP LOG ERROR");
+    }
     if (events.photoSaved)
         flash();
     if (events.photoFailed && events.settingsFailed)
         camera_notice("SAVE ERROR");
     else if (events.photoFailed)
-        camera_notice(photoError(events.photoError));
+        camera_notice(events.photoOutOfMemory ? "PHOTO - LOW MEMORY" : photoError(events.photoError));
     else if (events.settingsFailed)
         camera_notice("SETTINGS ERROR");
     else if (events.calibrationFailed)
@@ -345,7 +368,7 @@ static bool canCapture()
     return true;
 }
 
-void camera_take_photo_from_stream()
+void camera_take_photo_from_stream() try
 {
     if (!canCapture() || cameraWorker.capturePending())
         return;
@@ -366,8 +389,12 @@ void camera_take_photo_from_stream()
     if (!base || !cameraWorker.capture(base, std::move(pixels)))
         camera_notice(galleryIndexBusy() ? "GALLERY SCANNING" : "PHOTO ERROR");
 }
+catch (const std::bad_alloc &)
+{
+    camera_notice("PHOTO - LOW MEMORY");
+}
 
-void camera_record_toggle_dump_stream()
+void camera_record_toggle_dump_stream() try
 {
     if (video.recording == RecordState::Recording || video.recording == RecordState::Starting)
     {
@@ -377,11 +404,18 @@ void camera_record_toggle_dump_stream()
     }
     else if (video.recording != RecordState::Stopping && canCapture())
     {
-        if (videoPlayer.startRecording(allocateCaptureTarget()))
+        if (videoPlayer.startRecording(allocateCaptureTarget(), globalSettings.recordTemperature))
+        {
+            logRecording = globalSettings.recordTemperature;
             video.recording = RecordState::Starting;
+        }
         else if (galleryIndexBusy())
             camera_notice("GALLERY SCANNING");
         else
             recordingNotice.show("REC ERROR");
     }
+}
+catch (const std::bad_alloc &)
+{
+    recordingNotice.show("REC - LOW MEMORY");
 }

@@ -14,6 +14,9 @@ bool matchesMap(const char *directory, const GalleryCapture &shown, const Map &m
 // Supply a distinct reference photo and its map together, or neither.
 // On success filename is relative to directory, e.g. ThermalCSV/CAP00042-0001.csv.
 // Rows use zero-based image coordinates. Missing reference fields are empty.
+// A nonzero shift samples the reference at (x + refDx, y + refDy) and
+// appends its absolute reference_x,reference_y columns. No partial overlap.
 bool exportCsv(const char *directory, const GalleryCapture &shown, const Map &current, Rect region,
-               const GalleryCapture *reference, const Map *baseline, std::string &filename);
+               const GalleryCapture *reference, const Map *baseline, std::string &filename,
+               int refDx = 0, int refDy = 0);
 }

@@ -4,7 +4,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <system_error>
+#include <exception>
+#include <new>
 
 // Include backing buffers, side data and stream metadata in the byte budget.
 static uint64_t retainedBytes(const EncodedFrame &frame)
@@ -22,7 +23,19 @@ static uint64_t retainedBytes(const EncodedFrame &frame)
 
 void VideoRecorder::start()
 {
-    writer = std::thread(&VideoRecorder::run, this);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (quitting || writer.joinable())
+        return;
+    try
+    {
+        writer = std::thread(&VideoRecorder::run, this);
+    }
+    catch (const std::exception &)
+    {
+        // Allocation or thread creation failed. Preview can still run, but
+        // requestStart must reject work without a writer to drain the queue.
+        state = RecordState::Error;
+    }
 }
 
 static RecordState storageFailure(StorageError error)
@@ -48,25 +61,24 @@ void VideoRecorder::watchStorage(const char *directory)
     std::lock_guard<std::mutex> lock(mutex);
     if (quitting)
         return;
-    watchedDirectory = directory ? directory : "";
     space = {};
-    if (!watchedDirectory.empty() && !monitor.joinable())
+    try
     {
-        try
-        {
+        watchedDirectory = directory ? directory : "";
+        if (!watchedDirectory.empty() && !monitor.joinable())
             monitor = std::thread(&VideoRecorder::monitorStorage, this);
-        }
-        catch (const std::system_error &)
-        {
-            // Space display is optional. Writers still enforce the reserve.
-            watchedDirectory.clear();
-        }
+    }
+    catch (const std::exception &)
+    {
+        // Space display is optional. Writers still enforce the reserve.
+        watchedDirectory.clear();
     }
     refresh.notify_one();
 }
 
 void VideoRecorder::monitorStorage()
 {
+    std::string path;
     std::unique_lock<std::mutex> lock(mutex);
     while (!quitting)
     {
@@ -77,7 +89,12 @@ void VideoRecorder::monitorStorage()
             refresh.wait(lock);
             continue;
         }
-        const auto path = watchedDirectory;
+        try { path = watchedDirectory; }
+        catch (const std::bad_alloc &)
+        {
+            refresh.wait_for(lock, std::chrono::seconds(5));
+            continue;
+        }
         lock.unlock();
         const auto sample = storageInfo(path.c_str());
         lock.lock();
@@ -94,15 +111,34 @@ bool VideoRecorder::accepting() const
     return state == RecordState::Starting || state == RecordState::Recording;
 }
 
-bool VideoRecorder::requestStart(const CaptureTarget &base)
+bool VideoRecorder::requestStart(const CaptureTarget &base, uint32_t session)
 {
     std::lock_guard<std::mutex> lock(mutex);
-    if (quitting || !base || accepting() || state == RecordState::Stopping)
+    if (quitting || !writer.joinable() || !base || accepting() || state == RecordState::Stopping)
         return false;
-    target = base;
+    try { target = base; }
+    catch (const std::bad_alloc &) { return false; }
+    // One camera connection can span several clips. Each recording starts
+    // without a reading until its own sampling consumer has produced one.
+    readings = {};
+    latest = 0;
+    recordingSession = session;
     first = true;
     state = RecordState::Starting;
     return true;
+}
+
+void VideoRecorder::setTemperature(const TemperatureSample &sample)
+{
+    if (!sample.session || !sample.receivedMs)
+        return;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!accepting() || sample.session != recordingSession)
+        return;
+    const auto &last = readings[latest];
+    if (last.session != sample.session || last.receivedMs != sample.receivedMs || last.sequence != sample.sequence)
+        latest = (latest + 1) % readings.size();
+    readings[latest] = sample;
 }
 
 void VideoRecorder::updateRate(unsigned size, uint64_t receivedMs)
@@ -149,10 +185,23 @@ void VideoRecorder::submit(const VideoCodec &codec, uint64_t receivedMs)
     const auto size = retainedBytes(frame);
     if (size > MaxBytes - bytes)
         return drain(RecordState::BufferFull);
+    // A newer HTTP result can arrive between decoding and admission. Use
+    // only samples already available at this frame's monotonic timestamp.
+    timeline::Moment moment{receivedMs, recordingSession, {}};
+    if (recordingSession)
+    {
+        for (size_t i = 0; i < readings.size(); ++i)
+        {
+            const auto &sample = readings[(latest + readings.size() - i) % readings.size()];
+            if (sample.session == recordingSession && sample.receivedMs <= receivedMs &&
+                sample.receivedMs > moment.sample.receivedMs)
+                moment.sample = sample;
+        }
+    }
+    queue[(head + outstanding) % MaxFrames] = {std::move(frame), moment};
     first = false;
     ++outstanding;
     bytes += size;
-    queue.push_back({std::move(frame), receivedMs});
     wake.notify_one();
 }
 
@@ -169,7 +218,10 @@ void VideoRecorder::requestStop(bool disconnected)
 {
     std::lock_guard<std::mutex> lock(mutex);
     if (disconnected)
+    {
         rateStart = lastPacketMs = windowBytes = bytesPerSecond = 0;
+        readings = {};
+    }
     if (!accepting())
         return;
     // A manual cancellation before the first packet is intentional. Losing
@@ -180,9 +232,14 @@ void VideoRecorder::requestStop(bool disconnected)
         drain(disconnected ? RecordState::Interrupted : RecordState::Saved);
 }
 
-RecordState VideoRecorder::poll(RecordState *stoppingError, StorageInfo *storage)
+RecordState VideoRecorder::poll(RecordState *stoppingError, StorageInfo *storage, bool *timelineError)
 {
     std::lock_guard<std::mutex> lock(mutex);
+    if (timelineError)
+    {
+        *timelineError = unreportedTimelineError;
+        unreportedTimelineError = false;
+    }
     if (storage)
     {
         *storage = space;
@@ -219,7 +276,7 @@ bool VideoRecorder::shutdown()
         writer.join();
     if (monitor.joinable())
         monitor.join();
-    return !unreportedError;
+    return !unreportedError && !unreportedTimelineError;
 }
 
 void VideoRecorder::run()
@@ -229,28 +286,32 @@ void VideoRecorder::run()
     std::unique_lock<std::mutex> lock(mutex);
     for (;;)
     {
-        wake.wait(lock, [this] { return quitting || !queue.empty() || state == RecordState::Stopping; });
-        if (!queue.empty())
+        wake.wait(lock, [this] { return quitting || outstanding || state == RecordState::Stopping; });
+        if (outstanding)
         {
-            auto packet = std::move(queue.front());
-            queue.pop_front();
+            auto packet = std::move(queue[head]);
             const size_t size = retainedBytes(packet.frame);
             const bool opening = packet.frame.params != nullptr;
             // target is immutable until this recording reaches a terminal state.
             lock.unlock();
-            const bool ok = opening ? file.open(target, std::move(packet.frame)) : file.write(packet.frame);
+            const bool ok = opening ? file.open(target, std::move(packet.frame), packet.moment) :
+                                      file.write(packet.frame, packet.moment);
             if (opening && ok)
                 traceEvent("Recording first packet and cover written");
             packet.frame = {};
             lock.lock();
+            if (file.takeTimelineError())
+                unreportedTimelineError = true;
             if (file.storage().checkedMs)
                 space = file.storage();
+            head = (head + 1) % MaxFrames;
             --outstanding;
             bytes -= size;
             if (!ok)
             {
-                queue.clear();
-                bytes = outstanding = 0;
+                for (auto &slot : queue)
+                    slot.frame = {};
+                head = bytes = outstanding = 0;
                 drain(storageFailure(file.error()));
             }
             else
@@ -266,6 +327,8 @@ void VideoRecorder::run()
             const bool saved = file.finish();
             target = {};
             lock.lock();
+            if (file.takeTimelineError())
+                unreportedTimelineError = true;
             state = saved ? finishAs : storageFailure(file.error());
             refresh.notify_one();
             if (failed(state))

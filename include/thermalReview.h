@@ -1,5 +1,5 @@
 #pragma once
-#include "thermalMap.h"
+#include "thermalPanel.h"
 #include "utils/filenameAllocator.h"
 #include <atomic>
 #include <lvgl.h>
@@ -19,7 +19,7 @@ struct Photo
 using PhotoPtr = std::shared_ptr<const Photo>;
 PhotoPtr readPhoto(const char *directory, const GalleryCapture &source);
 
-// Owned by the LVGL thread. The reference and selected rectangle survive
+// Owned by the LVGL thread. The reference and selected rectangles survive
 // closing the gallery so the second photo can be taken after setting a baseline.
 class Review
 {
@@ -41,7 +41,7 @@ private:
     bool finish(bool notify);
     void reportError();
 
-    Rect region{64, 48, 32, 24};
+    Regions regions;
     PhotoPtr current, reference;
     bool opened = false, hasRaw = false, failed = false;
     uint32_t errorAt = 0;

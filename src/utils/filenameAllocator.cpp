@@ -18,7 +18,7 @@ namespace
 {
 constexpr int capacity = 100000;
 // Remove the cover last. If deleting a companion fails, the user can still see the capture.
-const char *const extensions[] = {".raw", ".mjpeg", ".jpeg"};
+const char *const extensions[] = {".raw", RecordingTimelineSuffix, ".mjpeg", ".jpeg"};
 static_assert(sizeof(extensions) / sizeof(extensions[0]) == GalleryCapture::Count, "Missing capture extension");
 
 struct GalleryIndex
@@ -49,8 +49,10 @@ int parseId(const char *name, bool &cover)
         id = id * 10 + name[i] - '0';
     }
     cover = strcmp(name + 8, ".jpeg") == 0;
-    const bool known = cover || strcmp(name + 8, ".raw") == 0 || strcmp(name + 8, ".mjpeg") == 0;
-    return known ? id : -1;
+    for (const char *extension : extensions)
+        if (strcmp(name + 8, extension) == 0)
+            return id;
+    return -1;
 }
 
 void indexEntry(GalleryIndex &index, DIR *reader, const dirent &entry)
@@ -162,7 +164,8 @@ bool matchesPhoto(int dir, const GalleryCapture &shown)
 {
     GalleryCapture current;
     if (shown.id < 0 || shown.id >= capacity || shown.files[GalleryCapture::Video].st_mode ||
-        !inspectCapture(dir, shown.id, current) || current.files[GalleryCapture::Video].st_mode ||
+        shown.files[GalleryCapture::Timeline].st_mode || !inspectCapture(dir, shown.id, current) ||
+        current.files[GalleryCapture::Video].st_mode || current.files[GalleryCapture::Timeline].st_mode ||
         !current.sameDirectory(shown))
         return false;
     for (auto part : {GalleryCapture::Cover, GalleryCapture::Raw})
@@ -278,6 +281,8 @@ bool eraseFiles(const char *directory, const GalleryCapture &shown)
     // removed or replaced companion invalidates the confirmation.
     GalleryCapture current;
     bool ok = inspectCapture(fd, shown.id, current) && current.sameGroup(shown);
+    if (current.files[GalleryCapture::Timeline].st_mode && !current.hasVideo())
+        ok = false; // A lone temperature log does not belong to a still photo.
     for (const auto &file : current.files)
         if (file.st_mode && (file.st_nlink != 1 || file.st_dev != current.directoryDevice))
             ok = false;
@@ -682,6 +687,13 @@ bool GalleryCapture::sameGroup(const GalleryCapture &other) const
     return true;
 }
 
+bool GalleryCapture::sameVideo(const GalleryCapture &other) const
+{
+    // An unavailable optional log must not prevent an old MJPEG from looping.
+    return id >= 0 && id == other.id && hasVideo() && sameDirectory(other) &&
+           sameFile(files[Video], other.files[Video]) && sameFile(files[Cover], other.files[Cover]);
+}
+
 int GalleryCapture::openPhotoDirectory(const char *directory) const
 {
     const int dir = openStorageDirectory(directory);
@@ -699,6 +711,23 @@ int openGalleryRaw(const char *directory, const GalleryCapture &shown)
     if (dir < 0)
         return -1;
     const int fd = openPart(dir, shown, GalleryCapture::Raw);
+    close(dir);
+    return fd;
+}
+
+int openGalleryTimeline(const char *directory, const GalleryCapture &shown)
+{
+    const auto &log = shown.files[GalleryCapture::Timeline];
+    if (shown.id < 0 || shown.id >= capacity || !shown.hasVideo() || !S_ISREG(log.st_mode) ||
+        log.st_nlink != 1 || log.st_dev != shown.directoryDevice)
+        return -1;
+    const int dir = openStorageDirectory(directory);
+    if (dir < 0)
+        return -1;
+    GalleryCapture current;
+    int fd = -1;
+    if (inspectCapture(dir, shown.id, current) && current.sameGroup(shown))
+        fd = openPart(dir, shown, GalleryCapture::Timeline);
     close(dir);
     return fd;
 }

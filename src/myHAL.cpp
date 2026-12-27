@@ -1,4 +1,5 @@
 #include "myHAL.h"
+#include "deviceTools.h"
 #include "lv_drivers/display/sunxifb.h"
 #include <unistd.h>
 #include <time.h>
@@ -101,16 +102,18 @@ static void encoder_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     const int move = encoder_new_move.exchange(0);
     const bool gallery = current_mode == MODE_GALLERY || current_mode == MODE_GALLERY_MENU;
-    data->enc_diff = current_mode != MODE_MAINPAGE && !gallery ? move : 0;
+    const bool manual = gallery || current_mode == MODE_DEVICE_TOOLS;
+    data->enc_diff = current_mode != MODE_MAINPAGE && !manual ? move : 0;
     // In the photo editor preserve multiple detents from a fast turn.
     // Gallery navigation still consumes only the sign, as does backlight control.
     if (move != 0)
-        last_encoder_direction = gallery ? move : (move > 0 ? 1 : -1);
+        last_encoder_direction = manual ? move : (move > 0 ? 1 : -1);
     encoderSampleDown = encoder_pressed;
     data->state = encoderSampleDown ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
     // LVGL can process the release before pollControls sees a queued cancel.
     // F2 leaves a menu. In the gallery, F3 and a turn also dismiss Delete.
-    const bool cancel = events[1] || (gallery && (events[2] || last_encoder_direction));
+    const bool cancel = events[1] || (current_mode == MODE_MAINMENU && events[2]) ||
+                        (gallery && (events[2] || last_encoder_direction));
     const bool focused = lv_group_get_focused(lv_group_get_default()) != nullptr;
     if (focused ? cancel : encoderSampleDown)
         lv_indev_wait_release(encoderInput);
@@ -159,7 +162,22 @@ static void pollControls(lv_timer_t *)
     for (int i = 0; i < 4; ++i)
         HAL::key_press_event[i] = events[i].exchange(false);
     refresh_poweroff_key();
-    if (current_mode == MODE_MAINPAGE)
+    if (current_mode == MODE_DEVICE_TOOLS)
+    {
+        const auto action = device::input(last_encoder_direction, HAL::key_press_event[3],
+                                          HAL::key_press_event[1], HAL::key_press_event[2]);
+        if (action == device::Action::Save)
+            cameraWorker.requestSettingsSave(globalSettings);
+        else if (action == device::Action::ResetPeak)
+            camera_reset_peak();
+        else if (action == device::Action::Close)
+        {
+            HAL::releaseMenuFocus();
+            current_mode = MODE_MAINPAGE;
+        }
+        HAL::key_press_event[1] = false;
+    }
+    else if (current_mode == MODE_MAINPAGE)
     {
         if (last_encoder_direction)
             Backlight_step(last_encoder_direction);

@@ -9,6 +9,41 @@ extern "C" {
 
 VideoPlayer videoPlayer;
 
+namespace
+{
+// Owned by the decoder thread. Only the display's BGRA copy is modified,
+// never FFmpeg's source frame or the packet used for recording and its cover.
+struct PreviewTone
+{
+    unsigned cached = 0xffff;
+    uint8_t levels[256];
+
+    void apply(uint8_t *pixels, unsigned tone)
+    {
+        if (tone == (50u | (50u << 8)))
+            return;
+        if (tone != cached)
+        {
+            const int brightness = tone & 255, contrast = tone >> 8;
+            // Contrast scales around mid-gray. Brightness sets the output
+            // midpoint. Round after both operations, then clip once.
+            for (int i = 0; i < 256; ++i)
+            {
+                const int scaled = (2 * i - 255) * contrast + 255 * brightness;
+                levels[i] = std::max(0, std::min(255, (scaled + 50) / 100));
+            }
+            cached = tone;
+        }
+        for (int i = 0; i < PreviewBytes; i += 4)
+        {
+            pixels[i] = levels[pixels[i]];
+            pixels[i + 1] = levels[pixels[i + 1]];
+            pixels[i + 2] = levels[pixels[i + 2]];
+        }
+    }
+};
+}
+
 void VideoPlayer::start(const std::string &url)
 {
     if (worker.joinable() || stopping)
@@ -40,6 +75,12 @@ void VideoPlayer::setPreviewVisible(bool visible)
         pending = false;
         frameMs = continuousSinceMs = pendingSinceUs = 0;
     }
+}
+
+void VideoPlayer::setPreviewTone(unsigned brightness, unsigned contrast)
+{
+    const unsigned tone = std::min(100u, brightness) | (std::min(100u, contrast) << 8);
+    previewTone.store(tone, std::memory_order_relaxed);
 }
 
 void VideoPlayer::setStatsEnabled(bool enabled)
@@ -81,15 +122,16 @@ VideoStatus VideoPlayer::poll()
     }
     RecordState stoppingError;
     StorageInfo storage{};
-    const auto recording = recorder.poll(&stoppingError, &storage);
-    return {session, recording, pixels, frameMs, continuousSinceMs, stoppingError, storage};
+    bool timelineError = false;
+    const auto recording = recorder.poll(&stoppingError, &storage, &timelineError);
+    return {session, recording, pixels, frameMs, continuousSinceMs, stoppingError, storage, timelineError};
 }
 
-bool VideoPlayer::startRecording(const CaptureTarget &base)
+bool VideoPlayer::startRecording(const CaptureTarget &base, bool logTemperature)
 {
     std::lock_guard<std::mutex> lock(mutex);
     return !stopping && session && monotonicMs() - lastDecodedMs < PreviewTimeoutMs &&
-           recorder.requestStart(base);
+           recorder.requestStart(base, logTemperature ? session : 0);
 }
 
 void VideoPlayer::stopRecording()
@@ -106,6 +148,7 @@ static uint64_t average(uint64_t total, uint64_t count)
 void VideoPlayer::run(const std::string &url)
 {
     VideoCodec codec(stopping);
+    PreviewTone tone;
     const uint64_t start = monotonicMs();
     const bool logStats = runtimeStatsEnabled();
     bool linkReady = false;
@@ -136,8 +179,12 @@ void VideoPlayer::run(const std::string &url)
                 const bool visible = !(view & 1u);
                 const uint64_t received = monotonicMs();
                 const uint64_t decodedAt = timed ? av_gettime_relative() : 0;
-                if (visible && !codec.convert(buffers[writing], sizeof(buffers[writing])))
-                    break;
+                if (visible)
+                {
+                    if (!codec.convert(buffers[writing], sizeof(buffers[writing])))
+                        break;
+                    tone.apply(buffers[writing], previewTone.load(std::memory_order_relaxed));
+                }
                 const uint64_t convertUs = timed && visible ? av_gettime_relative() - decodedAt : 0;
                 {
                     std::lock_guard<std::mutex> lock(mutex);

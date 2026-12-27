@@ -2,8 +2,11 @@
 // services are replaced, and all outputs go into an isolated temp directory.
 #include "my_main.h"
 #include "utils/tiny_jpeg.h"
+#include "deviceTools.h"
 #include <cassert>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -17,6 +20,8 @@ void CameraUtils::initHTTPClient() {}
 bool CameraUtils::setCenterMeasure(bool) { return true; }
 bool CameraUtils::set4117Cursor(bool, bool) { return true; }
 bool CameraUtils::setColorPalette(int value) { return value != 5; }
+bool CameraUtils::setDigitalNoiceReduce(int, int, int) { return true; }
+bool CameraUtils::setDigitalDetailEnhancement(bool, int) { return true; }
 bool CameraUtils::calibrateManually() { return true; }
 bool CameraUtils::readJpegWithExtra(const CaptureTarget &, StorageError *) { return false; }
 bool settings_write(const settingsStorage_t &) { return true; }
@@ -126,6 +131,10 @@ int main()
     initDisplay();
     globalSettings.enableMaxValueDisplay = globalSettings.enableGraph = 1;
     globalSettings.preserveUI = 1;
+    globalSettings.imageBrightness = globalSettings.imageContrast = 50;
+    globalSettings.highLimitC = 28;
+    globalSettings.lowLimitC = 0;
+    globalSettings.enableHighAlarm = globalSettings.enableLowAlarm = globalSettings.showPeak = 1;
     camera_ui_init();
     auto *preview = lv_obj_get_child(lv_scr_act(), 0);
     auto *status = lv_obj_get_child(lv_layer_top(), 0);
@@ -147,6 +156,11 @@ int main()
     assert(!hidden(preview) && hidden(status) && !hidden(crosshairs_max_obj));
     const auto session = uiTemperature.session;
     auto *control = lv_obj_get_child(lv_layer_top(), 2);
+    auto *alarm = lv_obj_get_child(lv_layer_top(), 4);
+    auto *peak = lv_obj_get_child(lv_layer_top(), 5);
+    until([&] { return !hidden(alarm) && !hidden(peak); });
+    assert(!strcmp(lv_label_get_text(alarm), "HIGH + LOW"));
+    assert(!strcmp(lv_label_get_text(peak), "PEAK 28.5 °C"));
     globalSettings.colorPalette = 5;
     until([&] { return !hidden(control) && !strcmp(lv_label_get_text(control), "CFG FAILED"); });
     assert(uiTemperature.state == TemperatureState::Valid);
@@ -157,6 +171,7 @@ int main()
     covered = true;
     until([&] { return videoPlayer.stats().skipped >= 3; });
     assert(hidden(preview) && hidden(status) && !camera_media_busy());
+    assert(hidden(alarm) && hidden(peak));
     const auto before = videoPlayer.stats();
     for (int i = 0; i < 4; ++i)
     {
@@ -171,12 +186,21 @@ int main()
     until([] { return uiTemperature.state == TemperatureState::Valid; });
     assert(uiTemperature.session == session && !hidden(preview));
     puts("PASS configuration failure feedback and invisible preview suppression");
+    globalSettings.recordTemperature = 1;
     camera_record_toggle_dump_stream();
     until([&] { return !hidden(dot); });
+    globalSettings.recordTemperature = 0; // Applies only to the next recording.
+    current_mode = MODE_DEVICE_TOOLS;
+    device::open();
+    const auto hiddenFrames = videoPlayer.stats().skipped;
+    until([&] { return videoPlayer.stats().skipped >= hiddenFrames + 15; });
+    assert(uiTemperature.state != TemperatureState::Valid && !hidden(dot));
+    device::input(0, false, false, true);
+    current_mode = MODE_MAINPAGE;
 
     // Hold the socket open. The measurement endpoint still replies immediately.
     until([&] { return labelIs("VIDEO HOLD"); });
-    assert(hidden(preview) && hidden(crosshairs_max_obj));
+    assert(hidden(preview) && hidden(crosshairs_max_obj) && hidden(alarm) && hidden(peak));
     assert(uiTemperature.state != TemperatureState::Valid);
     camera_record_toggle_dump_stream();
     until([] { return !camera_media_busy(); });
@@ -232,9 +256,15 @@ int main()
     assert(uiTemperature.session == session && uiTemperature.receivedMs >= afterGap);
     close(peer);
     until([&] { return labelIs("VIDEO OFFLINE"); });
-    assert(hidden(preview) && hidden(crosshairs_max_obj));
+    assert(hidden(preview) && hidden(crosshairs_max_obj) && hidden(alarm) && hidden(peak));
     assert(videoPlayer.stop() && cameraWorker.stop());
-    for (const char *file : {"photo.jpeg", "video.jpeg", "video.mjpeg"})
+    std::ifstream timeline("video.t.csv");
+    assert(timeline);
+    std::string log{std::istreambuf_iterator<char>(timeline), {}};
+    assert(log.find("frame,elapsed_ms,") == 0 && log.find(",valid,28.500000,-1.200000,") != std::string::npos);
+    timeline.close();
+    puts("PASS temperature timeline stays enabled through hidden menus and next-clip setting changes");
+    for (const char *file : {"photo.jpeg", "video.jpeg", "video.mjpeg", "video.t.csv"})
     {
         struct stat info{};
         assert(stat(file, &info) == 0 && info.st_size > 0 && unlink(file) == 0);

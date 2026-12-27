@@ -1,4 +1,5 @@
 #include <my_main.h>
+#include "deviceTools.h"
 
 // 处理中键按下事件
 #define MENU_BUTTON_2_BOX_WIDHT 230
@@ -12,6 +13,7 @@ static MyCard card_menuPage;
 static bool close_for_opening_submenu = false;
 static int selected_menu_number = -1;
 static bool expanded = false;
+static lv_obj_t *toolsHint;
 
 void event_button_clicked_cb(lv_event_t *e)
 {
@@ -178,6 +180,16 @@ void refresh_menu_key()
                 card_menuPage_create();
                 lv_anim_size(card_menuPage.obj, MENU_BUTTON_2_BOX_WIDHT, MENU_BUTTON_2_BOX_HEIGHT, 500, 0);
                 lv_anim_move(card_menuPage.obj, 0, MENU_BUTTON_2_BOX_Y_SHOW, 500, 0);
+                toolsHint = lv_label_create(lv_layer_sys());
+                lv_obj_set_style_text_font(toolsHint, &ui_font_tools16, 0);
+                lv_obj_set_style_text_color(toolsHint, lv_color_hex(0x89f2d6), 0);
+                lv_obj_set_style_bg_color(toolsHint, lv_color_hex(0x0b141f), 0);
+                lv_obj_set_style_bg_opa(toolsHint, LV_OPA_90, 0);
+                lv_obj_set_style_radius(toolsHint, 5, 0);
+                lv_obj_set_style_pad_hor(toolsHint, 14, 0);
+                lv_obj_set_style_pad_ver(toolsHint, 4, 0);
+                lv_label_set_text(toolsHint, "F3   高级设置");
+                lv_obj_align(toolsHint, LV_ALIGN_BOTTOM_MID, 0, -28);
                 current_mode = MODE_MAINMENU;
                 break;
             case MODE_GALLERY:
@@ -211,9 +223,16 @@ void refresh_menu_key()
     }
     else
     {
-        if (close_for_opening_submenu || (HAL::key_press_event[1] == true))
+        if (HAL::key_press_event[2] && !HAL::key_press_event[1] && !close_for_opening_submenu)
+        {
+            selected_menu_number = 3;
+            close_for_opening_submenu = true;
+        }
+        if (close_for_opening_submenu || HAL::key_press_event[1])
         {
             HAL::releaseMenuFocus();
+            lv_obj_del(toolsHint);
+            toolsHint = nullptr;
             if (close_for_opening_submenu == false)
             {
                 current_mode = MODE_MAINPAGE;
@@ -239,6 +258,10 @@ void refresh_menu_key()
                 case 2:
                     current_mode = MODE_SYSTEM_SETTINGS;
                     menu_system_show();
+                    break;
+                case 3:
+                    current_mode = MODE_DEVICE_TOOLS;
+                    device::open();
                     break;
                 default:
                     current_mode = MODE_MAINPAGE;

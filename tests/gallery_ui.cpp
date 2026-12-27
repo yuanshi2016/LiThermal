@@ -478,6 +478,67 @@ static void videoReplacement()
     puts("PASS looping video replacement triggers a rescan and a fresh still with RAW controls");
 }
 
+static void timedVideo()
+{
+    const std::string frames[] = {jpeg(56), jpeg(124), jpeg(220)};
+    save("CAP00046.jpeg", frames[0]);
+    save("CAP00046.mjpeg", frames[0] + frames[1] + frames[2]);
+    save("CAP00046.csv", "keep");
+    CaptureTarget target("CAP00046");
+    assert(target.pin(openStorageDirectory(".")));
+    timeline::Writer log;
+    assert(log.open(target));
+    uint64_t space = 1024 * 1024 * 64;
+    const uint64_t times[] = {1000, 1180, 1420};
+    for (int i = 0; i < 3; ++i)
+    {
+        timeline::Moment moment;
+        moment.session = moment.sample.session = 4;
+        moment.receivedMs = times[i];
+        moment.sample.sequence = i + 1;
+        moment.sample.receivedMs = times[i] - 5;
+        moment.sample.state = i == 1 ? TemperatureState::Frozen : TemperatureState::Valid;
+        moment.sample.value = {float(33 + i), -3.f, 20.f, {0, .5f}, {1.f, .25f}};
+        assert(log.append(moment, reinterpret_cast<const uint8_t *>(frames[i].data()), frames[i].size(), space));
+    }
+    assert(log.finish());
+
+    openGallery();
+    ready();
+    press(3);
+    waitFor([] { return fullscreen && playing; });
+    assert(nextFrameDelay == 180 && std::abs(fullColor() - 56) < 5);
+    assert(frameTemperatures && strstr(lv_label_get_text(frameTemperatures), "MAX 33.0"));
+    auto start = lastFrameAt;
+    waitFor([] { return fullColor() > 100; });
+    assert(lv_tick_elaps(start) >= 180 && nextFrameDelay == 240);
+    assert(std::abs(fullColor() - 124) < 5 && lv_obj_has_flag(frameTemperatures, LV_OBJ_FLAG_HIDDEN));
+    waitFor([] { return fullColor() > 200; });
+    assert(lv_tick_elaps(start) >= 420 && !lv_obj_has_flag(frameTemperatures, LV_OBJ_FLAG_HIDDEN));
+    assert(strstr(lv_label_get_text(frameTemperatures), "MAX 35.0"));
+    waitFor([] { return fullColor() < 80; });
+    assert(nextFrameDelay == 180 && strstr(lv_label_get_text(frameTemperatures), "MAX 33.0"));
+    back();
+    assert(!frameTemperatures);
+    startDelete();
+    save("replacement", "broken log");
+    assert(rename("replacement", "CAP00046.t.csv") == 0);
+    finishDelete();
+    assert(notice == "DELETE ERROR" && access("CAP00046.mjpeg", F_OK) == 0);
+    waitFor([] { return current_state == GALLERY_STATE_LIST && !galleryIndexBusy(); });
+    ready();
+    press(3);
+    waitFor([] { return fullscreen && playing; });
+    assert(nextFrameDelay == 40 && !frameTemperatures);
+    waitFor([] { return fullColor() > 200; });
+    assert(nextFrameDelay == 40 && !frameTemperatures);
+    back();
+    confirmDelete();
+    assert(access("CAP00046.t.csv", F_OK) != 0 && unlink("CAP00046.csv") == 0);
+    assert(current_mode == MODE_MAINPAGE);
+    puts("PASS timed MJPEG, exact-frame values, hidden frozen samples, damaged log fallback and safe group deletion");
+}
+
 static void comparePhotos()
 {
     // Keep the reference across the trip back to the camera. The second
@@ -552,7 +613,8 @@ static void comparePhotos()
     assert(!review.baseline() && notice == "REFERENCE CHANGED");
     press(2);
     assert(review.visible() && !thermal::panelComparing());
-    rotate(-1); // No baseline: Export is the last available button.
+    rotate(-1); // Zones
+    rotate(-1); // Export, skipping unavailable reference actions.
     save("replacement", rawPlane(99));
     assert(rename("replacement", "CAP00042.raw") == 0);
     press(3);
@@ -589,7 +651,8 @@ static void stopDuringExport()
         openStill(43);
         press(2);
         assert(review.visible() && !review.baseline());
-        rotate(-1);
+        rotate(-1); // Zones
+        rotate(-1); // Export
         press(3);
         assert(review.exporting());
         if (order == 2)
@@ -677,6 +740,7 @@ int main()
     slowStorage();
     reversalAndReplacement();
     videoReplacement();
+    timedVideo();
     comparePhotos();
     stopDuringExport();
     cleanupTests(initialDescriptors);

@@ -3,11 +3,14 @@
 #include "videoPlayer.h"
 #include "recordingFile.h"
 #include "utils/mediaFile.h"
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <new>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -19,6 +22,24 @@
 CameraUtils cameraUtils;
 bool CameraUtils::checkCameraConnection() { return true; }
 bool CameraUtils::setCameraIP() { return true; }
+
+// Only this executable replaces C++ allocation. FFmpeg's packet allocator
+// stays live while a full writer queue is tested under heap pressure.
+static thread_local bool testThread, refuseAllocation;
+static std::atomic<bool> refuseWorkerAllocation{false};
+
+void *operator new(size_t bytes)
+{
+    if (refuseAllocation || (!testThread && refuseWorkerAllocation.exchange(false)))
+        throw std::bad_alloc();
+    if (auto memory = std::malloc(bytes ? bytes : 1))
+        return memory;
+    throw std::bad_alloc();
+}
+
+// Keep the paired allocator visible to GCC's mismatched allocation check.
+__attribute__((noinline)) void operator delete(void *memory) noexcept { std::free(memory); }
+__attribute__((noinline)) void operator delete(void *memory, size_t) noexcept { std::free(memory); }
 
 template <typename F>
 static void waitFor(F predicate)
@@ -32,9 +53,39 @@ static void waitFor(F predicate)
 }
 
 static std::atomic<bool> entered{false}, blocked{true}, fail{false};
+static std::atomic<bool> failTimelineSync{false}, shortTimelineWrite{false};
+
+static bool isLog(int fd)
+{
+    struct stat path, actual;
+    return stat("limit.t.csv", &path) == 0 && fstat(fd, &actual) == 0 &&
+           path.st_ino == actual.st_ino && path.st_dev == actual.st_dev;
+}
+
+extern "C" ssize_t write(int fd, const void *data, size_t bytes)
+{
+    if (shortTimelineWrite && isLog(fd))
+    {
+        if (!lseek(fd, 0, SEEK_CUR))
+            bytes = std::min<size_t>(bytes, 9);
+        else
+        {
+            shortTimelineWrite = false;
+            errno = ENOSPC;
+            return -1;
+        }
+    }
+    return syscall(SYS_write, fd, data, bytes);
+}
+
 // Pause the actual first cover flush, without replacing the production writer.
 extern "C" int fsync(int fd)
 {
+    if (failTimelineSync && isLog(fd))
+    {
+        errno = EIO;
+        return -1;
+    }
     struct stat info;
     if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && !entered.exchange(true))
     {
@@ -248,6 +299,7 @@ static void capacityAndEstimate()
     recorder.requestStop();
     waitFor([&] { return recorder.poll() == RecordState::Saved; });
     probing = false;
+    assert(access("probe.t.csv", F_OK) != 0);
     assert(unlink("probe.mjpeg") == 0 && unlink("probe.jpeg") == 0);
     recorder.watchStorage(nullptr);
     puts("PASS actual compressed rate, reserve, discontinuity and stalled idle storage query");
@@ -315,8 +367,260 @@ static void changedStorage()
     puts("PASS queued card swap and equal-length in-place video or cover edits");
 }
 
+static TemperatureSample reading(uint32_t session, uint32_t sequence, uint64_t at,
+                                 TemperatureState state = TemperatureState::Valid)
+{
+    TemperatureSample result;
+    result.session = session;
+    result.sequence = sequence;
+    result.state = state;
+    result.receivedMs = at;
+    result.value = {26.5f, -12.25f, 17.875f, {0.75f, 1.f}, {0, 0.5f}};
+    return result;
+}
+
+static std::string contents(const char *name)
+{
+    std::ifstream input(name, std::ios::binary);
+    assert(input);
+    return {std::istreambuf_iterator<char>(input), {}};
+}
+
+static void admissionAndRestart()
+{
+    const auto size = makeInput(false);
+    std::atomic<bool> stop{false};
+    VideoCodec codec(stop);
+    assert(codec.open("in.mjpeg") && codec.readFrame());
+    VideoRecorder recorder;
+    recorder.start();
+    entered = false;
+    blocked = true;
+    fail = false;
+    assert(recorder.requestStart("ring", 11));
+    recorder.setTemperature(reading(11, 77, 990));
+    recorder.submit(codec, 1000);
+    waitFor([] { return entered.load(); });
+    refuseAllocation = true;
+    for (size_t i = 1; i < VideoRecorder::MaxFrames; ++i)
+        recorder.submit(codec, 1000 + i);
+    refuseAllocation = false;
+    recorder.requestStop();
+    blocked = false;
+    waitFor([&] { return recorder.poll() == RecordState::Saved; });
+    assert(contents("ring.mjpeg").size() == size * VideoRecorder::MaxFrames);
+    const auto csv = contents("ring.t.csv");
+    assert(std::count(csv.begin(), csv.end(), '\n') == int(VideoRecorder::MaxFrames) + 1);
+    assert(csv.find(",77,10,valid,") != std::string::npos);
+    assert(unlink("ring.jpeg") == 0 && unlink("ring.mjpeg") == 0 && unlink("ring.t.csv") == 0);
+
+    // Same camera and less than 500 ms since the previous clip. Neither an
+    // old sample nor the empty update before a new GET may supply a reading.
+    assert(recorder.requestStart("again", 11));
+    recorder.setTemperature({});
+    recorder.submit(codec, 1100);
+    recorder.requestStop();
+    waitFor([&] { return recorder.poll() == RecordState::Saved; });
+    assert(contents("again.t.csv").find(",,,missing,,,,,,,\r\n") != std::string::npos);
+    assert(unlink("again.jpeg") == 0 && unlink("again.mjpeg") == 0 && unlink("again.t.csv") == 0);
+    puts("PASS all 16 slots without C++ allocation and fresh samples required on rapid restart");
+
+    // Use a long name so neither the request nor the disk worker can rely
+    // on the implementation's inline string buffer. Both failures are recoverable.
+    const CaptureTarget target(std::string(88, 'a'));
+    const auto video = target.leaf(".mjpeg"), cover = target.leaf(".jpeg");
+    refuseAllocation = true;
+    const bool accepted = recorder.requestStart(target);
+    refuseAllocation = false;
+    assert(!accepted && recorder.requestStart(target));
+    refuseWorkerAllocation = true;
+    recorder.submit(codec);
+    waitFor([&] { return recorder.poll() == RecordState::Error; });
+    assert(!refuseWorkerAllocation && access(video.c_str(), F_OK) != 0 && access(cover.c_str(), F_OK) != 0);
+    assert(recorder.requestStart(target));
+    recorder.submit(codec);
+    recorder.requestStop();
+    waitFor([&] { return recorder.poll() == RecordState::Saved; });
+    assert(contents(video.c_str()).size() == size);
+    assert(unlink(video.c_str()) == 0 && unlink(cover.c_str()) == 0);
+
+    // Force a later allocation failure when the optional log copies the path
+    // after the first packet. The clip stays usable and the warning is delivered.
+    entered = false;
+    blocked = true;
+    assert(recorder.requestStart(target, 11));
+    recorder.submit(codec);
+    waitFor([] { return entered.load(); });
+    refuseWorkerAllocation = true;
+    recorder.requestStop();
+    blocked = false;
+    waitFor([&] { return recorder.poll() == RecordState::Saved; });
+    bool warning = false;
+    recorder.poll(nullptr, nullptr, &warning);
+    assert(!refuseWorkerAllocation && warning && recorder.shutdown());
+    assert(contents(video.c_str()).size() == size && access(target.leaf(RecordingTimelineSuffix).c_str(), F_OK) < 0);
+    assert(unlink(video.c_str()) == 0 && unlink(cover.c_str()) == 0);
+
+    RecordingFile file;
+    assert(file.open(target, codec.referenceFrame(true)));
+    refuseAllocation = true;
+    const bool saved = file.finish();
+    refuseAllocation = false;
+    assert(saved && unlink(video.c_str()) == 0 && unlink(cover.c_str()) == 0);
+    puts("PASS allocation failure before file creation, worker recovery and allocation-free finalization");
+}
+
+static void timelineRecording()
+{
+    const auto size = makeInput(false);
+    std::atomic<bool> stop{false};
+    VideoCodec codec(stop);
+    assert(codec.open("in.mjpeg") && codec.readFrame());
+    auto packet = codec.referenceFrame(false);
+    VideoRecorder recorder;
+    recorder.start();
+    entered = false;
+    blocked = true;
+    fail = false;
+    assert(recorder.requestStart("log", 11));
+    recorder.setTemperature(reading(12, 41, 998));
+    recorder.setTemperature(reading(11, 42, 1100)); // A future sample cannot be used yet.
+    recorder.submit(codec, 1000);
+    waitFor([] { return entered.load(); });
+    recorder.setTemperature(reading(11, 43, 1010));
+    recorder.submit(codec, 1030);
+    recorder.setTemperature(reading(11, 44, 1040, TemperatureState::Frozen));
+    recorder.submit(codec, 1060);
+    recorder.submit(codec, 1120); // Newest eligible sample is now 42.
+    recorder.setTemperature(reading(11, 45, 1150));
+    recorder.submit(codec, 1650); // Exactly at the freshness limit.
+    recorder.setTemperature(reading(11, 46, 1660, TemperatureState::Idle));
+    recorder.submit(codec, 1670);
+    recorder.setTemperature(reading(11, 47, 1700));
+    recorder.requestStop();
+    blocked = false;
+    waitFor([&] { return recorder.poll() == RecordState::Saved; });
+    bool failed = true;
+    recorder.poll(nullptr, nullptr, &failed);
+    assert(!failed && recorder.shutdown());
+    const auto video = contents("log.mjpeg");
+    const auto csv = contents("log.t.csv");
+    assert(video.size() == 6 * size && contents("log.jpeg") == contents("seed.jpeg"));
+    assert(std::count(csv.begin(), csv.end(), '\n') == 7);
+    assert(csv.find("\r\n0,0,") != std::string::npos && csv.find("\r\n5,670,") != std::string::npos);
+    assert(csv.find(",,,missing,,,,,,,\r\n") != std::string::npos);
+    assert(csv.find(",43,20,valid,26.500000,-12.250000,17.875000,0.750000,1.000000,0.000000,0.500000\r\n") != std::string::npos);
+    assert(csv.find(",44,20,frozen,,,,,,,\r\n") != std::string::npos);
+    assert(csv.find(",42,20,valid,") != std::string::npos && csv.find(",45,500,stale,,,,,,,\r\n") != std::string::npos);
+
+    timeline::Reader reader;
+    timeline::Playback row;
+    assert(reader.open(open("log.t.csv", O_RDONLY), video.size()));
+    const unsigned intervals[] = {30, 30, 60, 530, 20, 20};
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        assert(reader.next(packet.packet->data, size, row));
+        assert(row.delayMs == intervals[i] && row.valid == (i == 1 || i == 3));
+        if (row.valid)
+            assert(row.value.minTemperature == -12.25f && row.value.MaxTemperaturePoint.positionX == .75f);
+    }
+    assert(!reader.active());
+    assert(!reader.open(open("log.t.csv", O_RDONLY), video.size() + 1));
+    assert(reader.open(open("log.t.csv", O_RDONLY), video.size()));
+    std::vector<uint8_t> edited(packet.packet->data, packet.packet->data + size);
+    edited[size / 2] ^= 1;
+    assert(!reader.next(edited.data(), size, row) && !row.valid && row.delayMs == 40);
+    std::string corrupt = csv;
+    corrupt.replace(corrupt.find("0.750000"), 8, "1.100000");
+    std::ofstream("log.t.csv") << corrupt;
+    assert(reader.open(open("log.t.csv", O_RDONLY), video.size()));
+    assert(!reader.next(packet.packet->data, size, row) && !row.valid && row.delayMs == 40);
+    std::ofstream("log.t.csv") << csv.substr(0, csv.size() - 1);
+    assert(!reader.open(open("log.t.csv", O_RDONLY), video.size()));
+    assert(unlink("log.t.csv") == 0 && unlink("log.mjpeg") == 0 && unlink("log.jpeg") == 0);
+    puts("PASS recorded frame timestamps, session, future sample, freeze, stale and checked CSV playback");
+}
+
+static void timelineFailures()
+{
+    const unsigned bytes = makeInput(false);
+    std::atomic<bool> stop{false};
+    VideoCodec codec(stop);
+    assert(codec.open("in.mjpeg") && codec.readFrame());
+    for (int fault = 0; fault < 4; ++fault)
+    {
+        VideoRecorder recorder;
+        recorder.start();
+        assert(recorder.requestStart("limit", 5));
+        freeBytes = fault == 0 ? StorageReserveBytes + 2 * bytes : 64 * 1024 * 1024;
+        recorder.setTemperature(reading(5, 45, 500));
+        recorder.submit(codec, 501);
+        waitFor([&] { return recorder.poll() == RecordState::Recording; });
+        if (fault == 1)
+        {
+            assert(unlink("limit.t.csv") == 0);
+            std::ofstream("limit.t.csv") << "external";
+        }
+        if (fault == 2)
+        {
+            // Close of the main clip must succeed. Fail only the CSV fsync.
+            failTimelineSync = true;
+        }
+        if (fault == 3)
+            shortTimelineWrite = true;
+        recorder.requestStop();
+        waitFor([&] { return recorder.poll() == RecordState::Saved; });
+        assert(contents("limit.mjpeg").size() == bytes && contents("limit.jpeg") == contents("seed.jpeg"));
+        if (fault == 0)
+            assert(!recorder.shutdown()); // Without a UI consumer, shutdown reports the warning.
+        else
+        {
+            bool error = false;
+            assert(recorder.poll(nullptr, nullptr, &error) == RecordState::Saved && error);
+            recorder.poll(nullptr, nullptr, &error);
+            assert(!error && recorder.shutdown());
+        }
+        if (fault == 1)
+            assert(contents("limit.t.csv") == "external");
+        if (fault == 1 || fault == 2)
+            assert(unlink("limit.t.csv") == 0);
+        else
+            assert(access("limit.t.csv", F_OK) != 0);
+        assert(unlink("limit.mjpeg") == 0 && unlink("limit.jpeg") == 0);
+        fail = false;
+        failTimelineSync = false;
+    }
+    freeBytes = 64 * 1024 * 1024;
+    puts("PASS low space, host replacement, sync and short CSV writes preserve video and signal once");
+
+    RecordingFile file;
+    timeline::Moment moment{1010, 5, reading(5, 1, 1000)};
+    assert(file.open("many", codec.referenceFrame(true), moment));
+    const auto packet = codec.referenceFrame(false);
+    constexpr int frames = 200;
+    for (int i = 1; i < frames; ++i)
+    {
+        moment.receivedMs += 40;
+        assert(file.write(packet, moment));
+    }
+    assert(file.finish() && !file.takeTimelineError());
+    const auto rows = contents("many.t.csv");
+    assert(rows.size() > 8192 && std::count(rows.begin(), rows.end(), '\n') == frames + 1);
+    timeline::Reader reader;
+    assert(reader.open(open("many.t.csv", O_RDONLY), bytes * frames));
+    for (int i = 0; i < frames; ++i)
+    {
+        timeline::Playback frame;
+        assert(reader.next(packet.packet->data, bytes, frame) && frame.delayMs == 40);
+        assert(frame.valid == (10 + 40 * i < int(TemperatureFreshMs)));
+    }
+    assert(unlink("many.jpeg") == 0 && unlink("many.mjpeg") == 0 && unlink("many.t.csv") == 0);
+    puts("PASS multi-batch timeline and bounded sequential playback across 200 frames");
+}
+
 int main()
 {
+    testThread = true;
     av_log_set_level(AV_LOG_ERROR);
     char dir[] = "/tmp/lithermal-recorder-XXXXXX";
     assert(mkdtemp(dir) && chdir(dir) == 0);
@@ -325,6 +629,9 @@ int main()
     byteLimitAndShutdown();
     capacityAndEstimate();
     changedStorage();
+    admissionAndRestart();
+    timelineRecording();
+    timelineFailures();
     assert(unlink("in.mjpeg") == 0 && unlink("seed.jpeg") == 0);
     assert(chdir("/") == 0 && rmdir(dir) == 0);
     return 0;
