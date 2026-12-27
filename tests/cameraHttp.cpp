@@ -1,6 +1,11 @@
 // Exercise the real HTTP client and both worker threads on loopback only.
 #include "cameraConfig.h"
 #include "cameraWorker.h"
+#include "utils/thermalFiles.h"
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <memory>
 #include <cassert>
 #include <cstdio>
 #include <netinet/in.h>
@@ -148,6 +153,86 @@ static void tooLarge(const std::string &response)
     close(peer);
 }
 
+static std::string readFile(const char *path)
+{
+    std::ifstream file(path, std::ios::binary);
+    assert(file);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
+static void syntheticCapture()
+{
+    const std::string jpeg = readFile(TEST_FIXTURES "/yuv420.jpg");
+    std::string raw(thermal::RawBytes, '\0');
+    const auto setPoint = [&](int x, int y, float temp) {
+        uint32_t bits;
+        memcpy(&bits, &temp, sizeof(bits));
+        const size_t pos = (y * thermal::Width + x) * 4;
+        for (size_t i = 0; i < 4; ++i)
+            raw[pos + i] = char((bits >> (i * 8)) & 255);
+    };
+    setPoint(0, 0, -12.5f);
+    setPoint(158, 119, 10.25f);
+    setPoint(159, 119, 42.25f);
+    auto capture = [&](const std::string &bytes, const std::string &lengthHeader,
+                       const std::string &end, bool success) {
+        std::string body;
+        for (const auto &part : {std::string("{}"), jpeg})
+            body += "--Test123\r\nContent-Length: " + std::to_string(part.size()) + "\r\n\r\n" + part + "\r\n";
+        body += "--Test123\r\nContent-Type: application/octet-stream\r\n" + lengthHeader +
+                "\r\nContent-Disposition: attachment\r\n\r\n" + bytes + "\r\n--Test123" + end;
+        std::thread client([=] {
+            CameraUtils camera;
+            camera.initHTTPClient();
+            assert(camera.readJpegWithExtra("CAP00008") == success);
+        });
+        const int peer = acceptRequest("jpegPicWithAppendData");
+        assert(transmit(peer, "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; Boundary=\"Test123\"\r\n"
+                              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body));
+        close(peer);
+        client.join();
+        if (!success)
+        {
+            assert(access("CAP00008.jpeg", F_OK) != 0 && access("CAP00008.raw", F_OK) != 0);
+            return;
+        }
+
+        assert(readFile("CAP00008.jpeg") == jpeg && readFile("CAP00008.raw") == bytes);
+        GalleryCapture source;
+        const int file = openGalleryMedia(".", 8, true, source);
+        assert(file >= 0 && close(file) == 0);
+        std::unique_ptr<thermal::Map> map(new thermal::Map);
+        if (bytes.size() == thermal::RawBytes)
+        {
+            assert(thermal::loadMap(".", source, *map));
+            thermal::Stats stats;
+            assert(thermal::measure(*map, {0, 0, thermal::Width, thermal::Height}, stats));
+            assert(stats.min == -12.5f && stats.minX == 0 && stats.minY == 0);
+            assert(stats.max == 42.25f && stats.maxX == 159 && stats.maxY == 119);
+            assert(thermal::measure(*map, {158, 119, 2, 1}, stats) && stats.mean == 26.25);
+            std::string csv;
+            assert(thermal::exportCsv(".", source, *map, {158, 119, 2, 1}, nullptr, nullptr, csv));
+            assert(readFile(csv.c_str()).find("CAP00008,,158,119,10.25,,\r\nCAP00008,,159,119,42.25,,\r\n")
+                   != std::string::npos);
+            assert(unlink(csv.c_str()) == 0 && rmdir("ThermalCSV") == 0);
+        }
+        else
+            assert(!thermal::loadMap(".", source, *map));
+        assert(unlink("CAP00008.jpeg") == 0 && unlink("CAP00008.raw") == 0);
+    };
+    const std::string field = "Content-Length: 76800";
+    capture(raw, "cOntent-Length:\t76800 \t", "--\r\n", true);
+    // Archive an unknown, longer plane intact, but never present a measurement.
+    capture(raw + "--Test123", "Content-Length: 76809", "--", true);
+    capture(raw, "X-" + field, "--", false);
+    capture(raw, field + "\r\n" + field, "--", false);
+    capture(raw, field + " extra", "--", false);
+    capture(raw, field, "-incomplete", false);
+    capture(raw.substr(0, raw.size() - 1), "Content-Length: 76799", "--", false);
+    capture(raw, "Content-Length: 76804", "--", false);
+    puts("PASS synthetic HTTP -> JPEG/RAW -> coordinates, ROI, CSV and malformed length rejection");
+}
+
 static void drainPhoto(bool successful)
 {
     CameraWorker worker;
@@ -214,6 +299,7 @@ int main()
              std::string(65537, 'x') + "\r\n0\r\n\r\n");
     tooLarge("HTTP/1.1 200 OK\r\n\r\n" + std::string(65537, 'x'));
     puts("PASS oversized headers, fixed, chunked and close-delimited bodies rejected");
+    syntheticCapture();
     drainPhoto(true);
     drainPhoto(false);
     puts("PASS shutdown preserves a delayed RAW photo and bounds a stalled download");

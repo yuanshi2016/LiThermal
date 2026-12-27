@@ -15,6 +15,8 @@ endfunction()
 set(video_sources ../src/videoCodec.cpp ../src/videoPlayer.cpp
     ../src/videoRecorder.cpp ../src/recordingFile.cpp)
 set(temperature_sources ../src/temperature.cpp ../src/cJSON.c)
+set(temperature_file_sources ../src/thermalMap.cpp ../src/utils/thermalFiles.cpp
+    ../src/utils/filenameAllocator.cpp)
 set(ffmpeg_libs avformat avcodec avutil swscale)
 add_thermal_test(p0 60 p0.cpp ${video_sources} ${temperature_sources}
     ../src/cameraWorker.cpp ../src/utils/mediaFile.cpp)
@@ -24,14 +26,18 @@ target_link_libraries(recording_tests PRIVATE ${ffmpeg_libs})
 add_thermal_test(chroma 25 chroma.cpp ../src/videoCodec.cpp)
 target_compile_definitions(chroma_tests PRIVATE TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 target_link_libraries(chroma_tests PRIVATE ${ffmpeg_libs})
-add_thermal_test(camera_http 35 cameraHttp.cpp ../src/cameraUtils.cpp
+add_thermal_test(camera_http 35 cameraHttp.cpp ../src/cameraUtils.cpp ${temperature_file_sources}
     ../src/cameraWorker.cpp ${temperature_sources} ../src/utils/mediaFile.cpp)
+target_compile_definitions(camera_http_tests PRIVATE TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_thermal_test(camera 25 cameraWorker.cpp ../src/cameraWorker.cpp ${temperature_sources})
 add_thermal_test(gallery 90 gallery.cpp ../src/utils/filenameAllocator.cpp)
 add_thermal_test(battery 25 ui_battery.cpp)
 add_thermal_test(display_driver 10 display_driver.c)
 target_include_directories(display_driver_tests PRIVATE ../libs)
 add_thermal_test(camera_config 15 cameraConfig.cpp ../src/cameraConfig.cpp)
+
+add_thermal_test(thermal_files 75 thermal_files.cpp ${temperature_file_sources})
+add_thermal_test(thermal_map 15 thermal_map.cpp ../src/thermalMap.cpp)
 
 option(LITHERMAL_UI_TESTS "Run LVGL on a memory display with rlottie" OFF)
 if(LITHERMAL_UI_TESTS)
@@ -46,13 +52,15 @@ if(LITHERMAL_UI_TESTS)
         target_link_libraries(${name}_tests PRIVATE lvgl rlottie ${ffmpeg_libs})
     endfunction()
 
-    add_ui_test(gallery_ui gallery_ui.cpp ../src/videoCodec.cpp ../src/utils/filenameAllocator.cpp
-        ../src/imgs/clapperboard.c ../src/fonts/ui_font_ali24.c ../src/customtick.c)
+    set(gallery_sources ../src/videoCodec.cpp ${temperature_file_sources}
+        ../src/ui/thermalPanel.cpp ../src/ui/menu/thermalReview.cpp
+        ../src/imgs/clapperboard.c ../src/fonts/ui_font_ali24.c)
+    add_ui_test(thermal_panel thermal_panel.cpp ../src/ui/thermalPanel.cpp
+        ../src/thermalMap.cpp ../src/customtick.c)
+    add_ui_test(gallery_ui gallery_ui.cpp ${gallery_sources} ../src/customtick.c)
     add_ui_test(menu_focus menu_focus.cpp
         ../src/ui/button_2.cpp ../src/ui/menu/basic.cpp ../src/ui/menu/system.cpp
-        ../src/videoCodec.cpp ../src/utils/filenameAllocator.cpp
-        ../src/imgs/clapperboard.c ../src/fonts/ui_font_ali24.c
-        ../src/fonts/ui_font_chinese16.c ../src/fonts/ui_font_fontawesome24.c)
+        ${gallery_sources} ../src/fonts/ui_font_chinese16.c ../src/fonts/ui_font_fontawesome24.c)
     add_ui_test(overlays ui_overlays.cpp ../src/boot_wait.cpp ../src/cameraConfig.cpp
         ../src/ui/crosshairs.cpp ../src/ui/batteryCard.cpp ../src/imgs/bootlogo_full.c
         ../src/imgs/bolt.c ../src/fonts/crosshairs.c)
@@ -60,4 +68,16 @@ if(LITHERMAL_UI_TESTS)
         ../src/cameraWorker.cpp ../src/cameraConfig.cpp ../src/utils/mediaFile.cpp
         ../src/ui/camera.cpp ../src/ui/graph.cpp ../src/ui/crosshairs.cpp
         ../src/fonts/crosshairs.c ../src/customtick.c)
+endif()
+
+# These checks use an emulated ADB listing and private synthetic files only.
+if(NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 3.7 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        foreach(tool board_check check_export)
+            add_test(NAME ${tool} COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/${tool}_test.py")
+            set_tests_properties(${tool} PROPERTIES TIMEOUT 15)
+        endforeach()
+    endif()
 endif()

@@ -1,4 +1,6 @@
 #include <my_main.h>
+#include "thermalReview.h"
+#include "utils/thermalFiles.h"
 #include <cerrno>
 #include <condition_variable>
 #include <system_error>
@@ -13,6 +15,8 @@ struct GalleryFrame
     int id;
     bool full, video, ok;
     GalleryCapture capture;
+    thermal::PhotoPtr photo;
+    bool referenceChanged, mediaChanged;
     alignas(32) uint8_t pixels[PreviewBytes + AV_INPUT_BUFFER_PADDING_SIZE];
 };
 
@@ -43,6 +47,7 @@ class GalleryDecoder
     {
         int id;
         bool full, advance;
+        thermal::PhotoPtr reference;
     };
     std::thread worker;
     std::mutex mutex;
@@ -52,21 +57,43 @@ class GalleryDecoder
     Request request{};
     GalleryFrame frame;
 
-    void decode(VideoCodec &codec, Request job)
+    void decode(VideoCodec &codec, const Request &job)
     {
         frame.id = job.id;
         frame.full = job.full;
         // At end of a raw MJPEG, reopen and start again at the first complete frame.
+        frame.mediaChanged = false;
         bool decoded = job.advance && codec.readFrame();
         if (!decoded && !cancel)
         {
-            const int fd = openGalleryMedia(GALLERY_PATH, job.id, job.full, frame.capture);
-            decoded = openMedia(codec, fd) && codec.readFrame();
+            GalleryCapture next;
+            const int fd = openGalleryMedia(GALLERY_PATH, job.id, job.full, next);
+            // Reopening on loop must not silently switch to a replacement
+            // photo or a different video under the same CAP number.
+            frame.mediaChanged = job.advance && (!next.hasVideo() || !next.sameGroup(frame.capture));
+            frame.capture = next;
+            if (frame.mediaChanged)
+            {
+                if (fd >= 0)
+                    close(fd);
+            }
+            else
+                decoded = openMedia(codec, fd) && codec.readFrame();
         }
         frame.video = frame.capture.hasVideo();
         frame.ok = decoded && !cancel && codec.convert(frame.pixels, sizeof(frame.pixels));
         if (!job.full || !frame.video || !frame.ok)
             codec.closeInput();
+
+        // Only a full still photo needs a temperature plane. Keep all file
+        // access and the previous reference check off the LVGL thread.
+        frame.referenceChanged = false;
+        if (job.full && frame.ok && !frame.video && !cancel)
+        {
+            frame.photo = thermal::readPhoto(GALLERY_PATH, frame.capture);
+            frame.referenceChanged = job.reference &&
+                                     !thermal::matchesMap(GALLERY_PATH, job.reference->source, job.reference->data);
+        }
     }
 
     void run()
@@ -78,10 +105,11 @@ class GalleryDecoder
             wake.wait(lock, [this] { return pending || stopping; });
             if (stopping)
                 return;
-            const Request job = request;
+            const Request job = std::move(request);
             pending = false;
             cancel = false;
             lock.unlock();
+            frame.photo.reset();
             if (job.id < 0)
                 codec.closeInput();
             else
@@ -108,12 +136,12 @@ public:
         return true;
     }
 
-    void submit(int id, bool full = false, bool advance = false)
+    void submit(int id, bool full = false, bool advance = false, thermal::PhotoPtr reference = {})
     {
         std::lock_guard<std::mutex> lock(mutex);
         cancel = true;
         ready = false;
-        request = {id, full, advance};
+        request = {id, full, advance, std::move(reference)};
         pending = true;
         wake.notify_one();
     }
@@ -138,10 +166,13 @@ public:
             wake.notify_one();
         }
         worker.join();
+        frame.photo.reset();
+        request.reference.reset();
     }
 };
 
 GalleryDecoder decoder;
+thermal::Review review;
 lv_timer_t *indexTimer = nullptr;
 lv_timer_t *frameTimer = nullptr;
 bool haveIndex = false;
@@ -230,6 +261,7 @@ static void drawThumbnail(int slot, const GalleryFrame &frame)
 
 static void full_screen_hide()
 {
+    review.leave();
     decoder.submit(-1);
     requestedId = -1;
     playing = false;
@@ -238,6 +270,8 @@ static void full_screen_hide()
     fullscreen = nullptr;
     current_state = GALLERY_STATE_LIST;
 }
+
+static void rescanGallery(const char *message);
 
 static void updateGalleryFrame(lv_timer_t *)
 {
@@ -248,8 +282,12 @@ static void updateGalleryFrame(lv_timer_t *)
         {
             if (!frame->ok)
             {
+                const bool changed = frame->mediaChanged;
                 full_screen_hide();
-                camera_notice("MEDIA ERROR");
+                if (changed)
+                    rescanGallery("MEDIA CHANGED");
+                else
+                    camera_notice("MEDIA ERROR");
                 return;
             }
             memcpy(canvas_fullscreen_buffer, frame->pixels, PreviewBytes);
@@ -259,6 +297,8 @@ static void updateGalleryFrame(lv_timer_t *)
                 lv_canvas_set_buffer(fullscreen, canvas_fullscreen_buffer, PreviewWidth, PreviewHeight, LV_IMG_CF_TRUE_COLOR);
                 lv_obj_center(fullscreen);
                 lv_obj_fade_in(fullscreen, 300, 0);
+                if (!frame->video)
+                    review.present(fullscreen, frame->capture, frame->photo, frame->referenceChanged);
             }
             lv_obj_invalidate(fullscreen);
             playing = frame->video;
@@ -391,7 +431,10 @@ static void image_obj_slide_right(bool deleting)
 static void closeDeleteButton()
 {
     if (deleteButton)
+    {
+        HAL::releaseMenuFocus();
         lv_obj_del(deleteButton);
+    }
     deleteButton = nullptr;
     current_state = GALLERY_STATE_LIST;
 }
@@ -411,6 +454,15 @@ static void releaseGalleryCards()
             obj = nullptr;
         }
     }
+}
+
+static void rescanGallery(const char *message)
+{
+    releaseGalleryCards();
+    current_state = GALLERY_STATE_SCANNING;
+    lv_label_set_text(lbl_fileid, "Scanning...");
+    startGalleryIndex();
+    camera_notice(message);
 }
 
 static void menu_gallery_hide()
@@ -451,13 +503,10 @@ static void createDeleteButton()
         if (!deleteGalleryCapture(displayed[centerObject()]))
         {
             // MTP may have replaced the displayed group while the dialog was open.
-            releaseGalleryCards();
-            current_state = GALLERY_STATE_SCANNING;
-            lv_label_set_text(lbl_fileid, "Scanning...");
-            startGalleryIndex();
-            camera_notice("DELETE ERROR");
+            rescanGallery("DELETE ERROR");
             return;
         }
+        review.forget(displayed[centerObject()].id);
         totalImages = getTotalImages();
         if (!totalImages)
             menu_gallery_hide();
@@ -546,7 +595,7 @@ void startGalleryIndex()
         lv_timer_set_period(indexTimer, 5);
 }
 
-void stopGallery()
+bool stopGallery()
 {
     stopIndexTimer();
     if (current_state == GALLERY_STATE_FULLSCREEN)
@@ -555,7 +604,9 @@ void stopGallery()
         closeDeleteButton();
     if (current_state != GALLERY_STATE_CLOSED)
         menu_gallery_hide();
+    const bool csvSaved = review.stop();
     decoder.stop();
+    return csvSaved;
 }
 
 void menu_gallery_show()
@@ -598,6 +649,13 @@ void menu_gallery_loop(bool back)
         }
         return;
     case GALLERY_STATE_FULLSCREEN:
+        if (fullscreen && !playing && review.input(GALLERY_PATH, direction, enter, back, menu))
+            return;
+        if (menu && !back)
+        {
+            camera_notice(playing ? "NO RAW DATA" : "IMAGE LOADING");
+            return;
+        }
         if (back || enter)
             full_screen_hide();
         return;
@@ -615,7 +673,9 @@ void menu_gallery_loop(bool back)
         }
         if (menu)
         {
-            if (dirty[centerObject()])
+            if (review.exporting())
+                camera_notice("CSV BUSY");
+            else if (dirty[centerObject()])
                 camera_notice("IMAGE LOADING");
             else
                 createDeleteButton();
@@ -626,7 +686,7 @@ void menu_gallery_loop(bool back)
             current_state = GALLERY_STATE_FULLSCREEN;
             requestedId = image_src_id[centerObject()];
             lastFrameAt = lv_tick_get();
-            decoder.submit(requestedId, true);
+            decoder.submit(requestedId, true, false, review.baseline());
             return;
         }
         break;

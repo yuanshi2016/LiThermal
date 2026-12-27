@@ -1,6 +1,7 @@
 #include "utils/filenameAllocator.h"
 #include <bitset>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -81,7 +82,33 @@ int openDirectory(const char *path)
 {
     if (!path || !*path)
         return -1;
-    return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    // O_NOFOLLOW alone only protects the last component (and not a trailing slash).
+    constexpr int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    int dir = open(*path == '/' ? "/" : ".", flags);
+    while (dir >= 0 && *path)
+    {
+        path += strspn(path, "/");
+        const auto len = strcspn(path, "/");
+        if (!len)
+            break;
+        if (len > NAME_MAX || (len == 2 && path[0] == '.' && path[1] == '.'))
+        {
+            close(dir);
+            errno = EINVAL;
+            return -1;
+        }
+        char component[NAME_MAX + 1];
+        memcpy(component, path, len);
+        component[len] = '\0';
+        const int child = openat(dir, component, flags);
+        const int error = errno;
+        close(dir);
+        if (child < 0)
+            errno = error;
+        dir = child;
+        path += len;
+    }
+    return dir;
 }
 
 int openIndexedDirectory()
@@ -115,19 +142,29 @@ std::string captureName(int id)
 bool sameFile(const struct stat &a, const struct stat &b)
 {
     return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode &&
-           a.st_size == b.st_size &&
+           a.st_size == b.st_size && a.st_nlink == b.st_nlink &&
            a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
            a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
 }
 
+void partName(char (&name)[16], int id, int part)
+{
+    snprintf(name, sizeof(name), "CAP%05d%s", id, extensions[part]);
+}
+
 bool inspectCapture(int dir, int id, GalleryCapture &capture)
 {
-    const auto base = captureName(id);
+    struct stat parent;
+    if (fstat(dir, &parent) != 0)
+        return false;
+    capture.directoryDevice = parent.st_dev;
+    capture.directoryInode = parent.st_ino;
     for (int i = 0; i < GalleryCapture::Count; ++i)
     {
-        const auto name = base + extensions[i];
+        char name[16];
+        partName(name, id, i);
         struct stat info;
-        if (fstatat(dir, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0)
+        if (fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) == 0)
             capture.files[i] = info;
         else if (errno != ENOENT)
             return false;
@@ -135,6 +172,38 @@ bool inspectCapture(int dir, int id, GalleryCapture &capture)
     if (!S_ISREG(capture.files[GalleryCapture::Cover].st_mode))
         return false;
     capture.id = id;
+    return true;
+}
+
+// Bind the identity used for confirmation to the descriptor actually decoded.
+int openPart(int dir, const GalleryCapture &capture, int part)
+{
+    char name[16];
+    partName(name, capture.id, part);
+    const int fd = openat(dir, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    struct stat info;
+    if (fd >= 0 && (fstat(fd, &info) != 0 || !sameFile(info, capture.files[part])))
+    {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool matchesPhoto(int dir, const GalleryCapture &shown)
+{
+    GalleryCapture current;
+    if (shown.id < 0 || shown.id >= capacity || shown.files[GalleryCapture::Video].st_mode ||
+        !inspectCapture(dir, shown.id, current) || current.files[GalleryCapture::Video].st_mode ||
+        !current.sameDirectory(shown))
+        return false;
+    for (auto part : {GalleryCapture::Cover, GalleryCapture::Raw})
+    {
+        const auto &file = current.files[part];
+        if (!S_ISREG(file.st_mode) || file.st_nlink != 1 || file.st_dev != current.directoryDevice ||
+            !sameFile(file, shown.files[part]))
+            return false;
+    }
     return true;
 }
 
@@ -317,22 +386,51 @@ int openGalleryMedia(const char *directory, int id, bool fullscreen, GalleryCapt
         return -1;
     int fd = -1;
     if (inspectCapture(dir, id, capture))
-    {
-        const int part = fullscreen && capture.hasVideo() ? GalleryCapture::Video : GalleryCapture::Cover;
-        const auto name = captureName(id) + extensions[part];
-        fd = openat(dir, name.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-        // Bind the identity used for confirmation to the descriptor actually decoded.
-        struct stat info;
-        if (fd >= 0 && (fstat(fd, &info) != 0 || !sameFile(info, capture.files[part])))
-        {
-            close(fd);
-            fd = -1;
-        }
-    }
+        fd = openPart(dir, capture, fullscreen && capture.hasVideo() ? GalleryCapture::Video : GalleryCapture::Cover);
     close(dir);
     if (fd < 0)
         capture.id = -1;
     return fd;
+}
+
+bool GalleryCapture::sameGroup(const GalleryCapture &other) const
+{
+    if (id < 0 || id != other.id || !sameDirectory(other))
+        return false;
+    for (int i = 0; i < Count; ++i)
+        if ((files[i].st_mode && !S_ISREG(files[i].st_mode)) || !sameFile(files[i], other.files[i]))
+            return false;
+    return true;
+}
+
+int GalleryCapture::openPhotoDirectory(const char *directory) const
+{
+    const int dir = openDirectory(directory);
+    if (dir >= 0 && !matchesPhoto(dir, *this))
+    {
+        close(dir);
+        return -1;
+    }
+    return dir;
+}
+
+int openGalleryRaw(const char *directory, const GalleryCapture &shown)
+{
+    const int dir = shown.openPhotoDirectory(directory);
+    if (dir < 0)
+        return -1;
+    const int fd = openPart(dir, shown, GalleryCapture::Raw);
+    close(dir);
+    return fd;
+}
+
+bool galleryCaptureMatches(const char *directory, const GalleryCapture &shown)
+{
+    const int dir = shown.openPhotoDirectory(directory);
+    if (dir < 0)
+        return false;
+    close(dir);
+    return true;
 }
 
 bool deleteGalleryCapture(const GalleryCapture &shown)
@@ -347,12 +445,7 @@ bool deleteGalleryCapture(const GalleryCapture &shown)
     // Preflight the entire displayed group before unlinking anything. A new, removed or
     // replaced companion also invalidates the confirmation, even if the JPEG is unchanged.
     GalleryCapture current;
-    bool ok = inspectCapture(fd, id, current);
-    for (int i = 0; ok && i < GalleryCapture::Count; ++i)
-    {
-        const auto &file = current.files[i];
-        ok = (!file.st_mode || S_ISREG(file.st_mode)) && sameFile(file, shown.files[i]);
-    }
+    bool ok = inspectCapture(fd, id, current) && current.sameGroup(shown);
     const auto base = captureName(id);
     for (int i = 0; ok && i < GalleryCapture::Count; ++i)
     {

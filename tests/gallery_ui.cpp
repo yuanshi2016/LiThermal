@@ -1,6 +1,9 @@
 // Use the real gallery with an in-memory display and a private working directory.
 // The translation unit includes the UI so it can drive events without a physical encoder.
 #include "my_main.h"
+#include "thermalPanel.h"
+#include <algorithm>
+#include <cstring>
 #undef GALLERY_PATH
 #define GALLERY_PATH "."
 #include "../src/ui/menu/gallery.cpp"
@@ -11,7 +14,9 @@
 #include <fstream>
 #include <vector>
 
+bool global_poweroff_request = false;
 bool HAL::key_press_event[4]{};
+void HAL::releaseMenuFocus() { lv_group_remove_all_objs(lv_group_get_default()); }
 int last_encoder_direction;
 current_mode_t current_mode = MODE_MAINPAGE;
 static std::string notice;
@@ -187,6 +192,8 @@ static void bootAndPlayback()
     assert(std::abs(thumbColor() - 192) < 5);
     press(3);
     waitFor([] { return fullscreen && playing; });
+    press(2);
+    assert(!review.visible() && notice == "NO RAW DATA");
     assert(std::abs(fullColor() - 192) < 5);
     waitFor([] { return fullColor() < 50; });
     waitFor([] { return fullColor() > 220; });
@@ -199,6 +206,8 @@ static void bootAndPlayback()
     press(3);
     waitFor([] { return fullscreen && !playing; });
     assert(std::abs(fullColor() - 32) < 5);
+    press(2);
+    assert(!review.visible() && notice == "RAW UNAVAILABLE");
     press(3);
     puts("PASS gallery 160x120 covers, still photos and looping 320x240 MJPEG");
 }
@@ -303,6 +312,198 @@ static void reversalAndReplacement()
     puts("PASS gallery stale JPEG and companion confirmations rejected and thumbnails refreshed");
 }
 
+static std::string rawPlane(float value)
+{
+    std::string bytes(thermal::RawBytes, '\0');
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    for (size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = char((bits >> (8 * (i % 4))) & 255);
+    return bytes;
+}
+
+static void openStill(int id)
+{
+    openGallery();
+    ready();
+    assert(selected() == id);
+    press(3);
+    waitFor([] { return fullscreen && !playing; });
+}
+
+static void turnRight(int steps)
+{
+    for (int i = 0; i < steps; ++i)
+        rotate(1);
+}
+
+static void videoReplacement()
+{
+    save("CAP00039.jpeg", jpeg(72));
+    save("CAP00039.mjpeg", jpeg(72) + jpeg(80));
+    openGallery();
+    ready();
+    press(3);
+    waitFor([] { return fullscreen && playing; });
+    // Simulate replacing a video with a still while FFmpeg has it open.
+    save("CAP00039.raw", rawPlane(21));
+    assert(unlink("CAP00039.mjpeg") == 0);
+    waitFor([] { return !fullscreen && current_state == GALLERY_STATE_LIST; });
+    assert(!playing && !review.visible() && notice == "MEDIA CHANGED");
+    ready();
+    press(3);
+    waitFor([] { return fullscreen && !playing; });
+    press(2);
+    assert(review.visible());
+    back();
+    back();
+    confirmDelete();
+    assert(current_mode == MODE_MAINPAGE);
+    puts("PASS looping video replacement triggers a rescan and a fresh still with RAW controls");
+}
+
+static void comparePhotos()
+{
+    // Keep the reference across the trip back to the camera. The second
+    // image does not exist yet when the first one is selected.
+    save("CAP00041.jpeg", jpeg(64));
+    openStill(41);
+    press(2);
+    assert(!review.visible() && notice == "NO RAW DATA");
+    back();
+    back();
+
+    save("CAP00041.raw", rawPlane(20.25f));
+    openStill(41);
+    press(2);
+    assert(review.visible() && !review.baseline());
+    press(3);
+    turnRight(2);
+    assert(thermal::panelRegion().x == 66);
+    press(2); // F3 closes without committing an unfinished edit.
+    assert(!review.visible() && fullscreen);
+    press(2);
+    assert(review.visible() && thermal::panelRegion().x == 64);
+    press(3); // Edit X and commit a non-default position.
+    turnRight(1);
+    press(3);
+    assert(thermal::panelRegion().x == 65);
+    turnRight(4);
+    press(3); // Set ref.
+    assert(review.baseline() && review.baseline()->source.id == 41);
+    back();
+    assert(!review.visible() && fullscreen);
+    back();
+    back();
+    assert(current_mode == MODE_MAINPAGE && review.baseline());
+
+    save("CAP00042.jpeg", jpeg(96));
+    save("CAP00042.raw", rawPlane(27.75f));
+    openStill(42);
+    press(2);
+    assert(review.visible() && thermal::panelRegion().x == 65);
+    turnRight(5);
+    press(3); // Explicitly confirm a matched view before computing a delta.
+    assert(!thermal::panelComparing());
+    press(3);
+    assert(thermal::panelComparing());
+    rotate(1);
+    press(3); // Export.
+    assert(review.exporting());
+    press(3);
+    assert(notice == "CSV BUSY");
+    back();
+    back();
+    press(2); // No delete confirmation while the export is being finalized.
+    assert(!deleteButton && notice == "CSV BUSY");
+    back();
+    assert(current_mode == MODE_MAINPAGE);
+    waitFor([] { return !review.exporting(); });
+    const char *csv = "ThermalCSV/CAP00042-0001.csv";
+    assert(notice.find("CAP00042-0001.csv") != std::string::npos);
+    std::ifstream in(csv, std::ios::binary);
+    const std::string body(std::istreambuf_iterator<char>(in), {});
+    assert(std::count(body.begin(), body.end(), '\n') == 32 * 24 + 1);
+    assert(body.find("CAP00042,CAP00041,65,48,27.75,20.25,7.5\r\n") != std::string::npos);
+    assert(body.find("CAP00042,CAP00041,96,71,27.75,20.25,7.5\r\n") != std::string::npos);
+    in.close();
+    puts("PASS matched ROI, 7.5 C delta, export after leaving gallery and duplicate press");
+
+    // A new file bearing an old name cannot silently become the baseline.
+    save("replacement", rawPlane(44));
+    assert(rename("replacement", "CAP00041.raw") == 0);
+    openStill(42);
+    assert(!review.baseline() && notice == "REFERENCE CHANGED");
+    press(2);
+    assert(review.visible() && !thermal::panelComparing());
+    rotate(-1); // No baseline: Export is the last available button.
+    save("replacement", rawPlane(99));
+    assert(rename("replacement", "CAP00042.raw") == 0);
+    press(3);
+    waitFor([] { return !review.exporting(); });
+    assert(notice == "CSV ERROR" && access("ThermalCSV/CAP00042-0002.csv", F_OK) != 0);
+    back();
+    back();
+    back();
+
+    openStill(42);
+    press(2);
+    turnRight(4);
+    press(3);
+    assert(review.baseline());
+    back();
+    back();
+    confirmDelete();
+    assert(!review.baseline());
+    confirmDelete();
+    assert(current_mode == MODE_MAINPAGE);
+    assert(unlink(csv) == 0 && rmdir("ThermalCSV") == 0);
+    puts("PASS changed reference invalidation, replaced photo export refused, CSV survives source deletion");
+}
+
+static void stopDuringExport()
+{
+    save("CAP00043.jpeg", jpeg(80));
+    save("CAP00043.raw", rawPlane(-12.5f));
+    for (int order = 0; order < 4; ++order)
+    {
+        const bool success = order == 0;
+        if (!success)
+            save("ThermalCSV", "ordinary file"); // Directory cannot be created.
+        openStill(43);
+        press(2);
+        assert(review.visible() && !review.baseline());
+        rotate(-1);
+        press(3);
+        assert(review.exporting());
+        if (order == 2)
+        {
+            global_poweroff_request = true;
+            waitMs(120); // Completion timer must leave a pending error for stop().
+            assert(review.exporting());
+        }
+        if (order == 3)
+        {
+            waitFor([] { return !review.exporting(); });
+            assert(notice == "CSV ERROR"); // Power key after the timer but before refresh.
+        }
+        assert(review.stop() == success && !review.exporting() && !review.visible());
+        global_poweroff_request = false;
+        assert(review.stop()); // A single error is only reported once.
+        if (success)
+        {
+            assert(unlink("ThermalCSV/CAP00043-0001.csv") == 0);
+            assert(rmdir("ThermalCSV") == 0);
+        }
+        else
+            assert(unlink("ThermalCSV") == 0);
+        back();
+        back();
+    }
+    assert(unlink("CAP00043.jpeg") == 0 && unlink("CAP00043.raw") == 0);
+    puts("PASS shutdown joins a pending CSV and preserves storage failures across the final UI tick");
+}
+
 static void cleanupTests(int initialDescriptors)
 {
     save("CAP00019.jpeg", "bad");
@@ -341,7 +542,7 @@ static void cleanupTests(int initialDescriptors)
     assert(descriptorCount() == initialDescriptors);
     openGallery();
     press(3);
-    stopGallery();
+    assert(stopGallery());
     assert(descriptorCount() == initialDescriptors);
     waitFor([] { return lv_obj_get_child_cnt(lv_layer_top()) == 0; });
     assert(unlink("CAP00000.jpeg") == 0);
@@ -358,6 +559,9 @@ int main()
     bootAndPlayback();
     navigationAndDeletion();
     reversalAndReplacement();
+    videoReplacement();
+    comparePhotos();
+    stopDuringExport();
     cleanupTests(initialDescriptors);
     assert(chdir("/") == 0 && rmdir(path) == 0);
     return 0;

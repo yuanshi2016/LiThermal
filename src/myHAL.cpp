@@ -27,6 +27,7 @@ bool global_poweroff_request = false;
 static pthread_t thread_key, thread_encoder;
 static std::atomic<int> encoder_new_move{0};
 static std::atomic<bool> encoder_pressed{false};
+static bool encoderSampleDown = false; // Last state delivered to LVGL, UI thread only.
 static lv_indev_t *encoderInput;
 static volatile sig_atomic_t exitRequested = 0;
 
@@ -98,20 +99,25 @@ static void *thread_refreshEncoder(void *)
 // LVGL编码器读取
 static void encoder_read(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
-    int move = encoder_new_move.exchange(0);
-    data->enc_diff = current_mode != MODE_MAINPAGE && current_mode != MODE_GALLERY ? move : 0;
+    const int move = encoder_new_move.exchange(0);
+    const bool gallery = current_mode == MODE_GALLERY || current_mode == MODE_GALLERY_MENU;
+    data->enc_diff = current_mode != MODE_MAINPAGE && !gallery ? move : 0;
+    // In the photo editor preserve multiple detents from a fast turn.
+    // Gallery navigation still consumes only the sign, as does backlight control.
     if (move != 0)
-        last_encoder_direction = move > 0 ? 1 : -1;
-    const bool down = encoder_pressed;
-    data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
-    if (!down)
-        return;
+        last_encoder_direction = gallery ? move : (move > 0 ? 1 : -1);
+    encoderSampleDown = encoder_pressed;
+    data->state = encoderSampleDown ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    // LVGL can process the release before pollControls sees a queued cancel.
+    // F2 leaves a menu. In the gallery, F3 and a turn also dismiss Delete.
+    const bool cancel = events[1] || (gallery && (events[2] || last_encoder_direction));
+    const bool focused = lv_group_get_focused(lv_group_get_default()) != nullptr;
+    if (focused ? cancel : encoderSampleDown)
+        lv_indev_wait_release(encoderInput);
     // A widget handles Enter on release. Do not replay the same press on a
     // different page if a click (e.g. deleting the last photo) closes it.
-    if (lv_group_get_focused(lv_group_get_default()))
+    if (encoderSampleDown && focused)
         events[3] = false;
-    else
-        lv_indev_wait_release(encoderInput);
 }
 
 void HAL::releaseMenuFocus()
@@ -123,7 +129,8 @@ void HAL::releaseMenuFocus()
         lv_group_remove_all_objs(group);
         lv_group_set_editing(group, false);
     }
-    if (encoder_pressed)
+    // The hardware may already be up while LVGL still owns the earlier press.
+    if (encoderInput && (encoderSampleDown || encoder_pressed))
         lv_indev_wait_release(encoderInput);
 }
 // 初始化输入设备
@@ -161,7 +168,9 @@ static void pollControls(lv_timer_t *)
         if (HAL::key_press_event[3])
             camera_take_photo_from_stream();
     }
-    else if (current_mode == MODE_GALLERY || current_mode == MODE_GALLERY_MENU)
+    // F2 is dispatched below by refresh_menu_key(). Never commit an edit
+    // or enter a submenu first when Back arrives in the same input sample.
+    else if ((current_mode == MODE_GALLERY || current_mode == MODE_GALLERY_MENU) && !HAL::key_press_event[1])
         menu_gallery_loop(false);
     last_encoder_direction = 0;
     refresh_menu_key();

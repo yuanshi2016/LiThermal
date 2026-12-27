@@ -6,9 +6,11 @@ CameraUtils cameraUtils;
 
 #include "cJSON.h"
 #include "utils/mediaFile.h"
+#include "thermalMap.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cctype>
 #include <cstring>
 #include <net/if.h>
 #include <poll.h>
@@ -342,7 +344,10 @@ void CameraUtils::setDigitalDetailEnhancement(bool en, int level)
 // Require complete, length-delimited parts; JPEG/RAW bytes may contain arbitrary text.
 static bool splitCapture(const std::string &type, const std::string &body, std::string (&parts)[3])
 {
-    size_t pos = type.find("boundary=");
+    std::string normalized = type;
+    for (char &c : normalized)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    size_t pos = normalized.find("boundary=");
     if (pos == std::string::npos)
         return false;
     pos += 9;
@@ -360,21 +365,28 @@ static bool splitCapture(const std::string &type, const std::string &body, std::
         if (pos == std::string::npos)
             return false;
         pos += delimiter.size();
+        if (body.compare(pos, 2, "\r\n") != 0)
+            return false;
         const size_t end = body.find("\r\n\r\n", pos);
         if (end == std::string::npos || end - pos > 8192)
             return false;
         std::string header = body.substr(pos, end - pos);
         for (char &c : header)
             c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        size_t field = header.find("content-length:");
-        if (field == std::string::npos)
+        // Only one complete Content-Length line may describe the binary
+        // payload. A filename, X-Content-Length or second field cannot set it.
+        constexpr char key[] = "\r\ncontent-length:";
+        size_t field = header.find(key);
+        if (field == std::string::npos || header.find(key, field + 1) != std::string::npos)
             return false;
-        field = header.find_first_not_of(" \t", field + 15);
+        field = header.find_first_not_of(" \t", field + sizeof(key) - 1);
         if (field == std::string::npos || !std::isdigit(static_cast<unsigned char>(header[field])))
             return false;
         char *tail;
-        unsigned long length = strtoul(header.c_str() + field, &tail, 10);
-        if ((*tail && *tail != '\r' && *tail != ' ') || length == 0 || length > body.size() - end - 4)
+        const unsigned long length = strtoul(header.c_str() + field, &tail, 10);
+        const size_t next = header.find_first_not_of(" \t", tail - header.c_str());
+        if ((next != std::string::npos && header.compare(next, 2, "\r\n") != 0) ||
+            length == 0 || length > body.size() - end - 4)
             return false;
         pos = end + 4;
         part.assign(body, pos, length);
@@ -384,7 +396,15 @@ static bool splitCapture(const std::string &type, const std::string &body, std::
         if (body.compare(pos, delimiter.size(), delimiter) != 0)
             return false;
     }
-    return true;
+    // A module may append other parts after RAW. Require a complete
+    // delimiter line, but leave those optional payloads uninterpreted.
+    pos += delimiter.size();
+    if (body.compare(pos, 2, "--") == 0)
+    {
+        pos += 2;
+        return pos == body.size() || body.compare(pos, 2, "\r\n") == 0;
+    }
+    return body.compare(pos, 2, "\r\n") == 0 && pos + 2 < body.size();
 }
 
 bool CameraUtils::readJpegWithExtra(const std::string &base)
@@ -397,7 +417,7 @@ bool CameraUtils::readJpegWithExtra(const std::string &base)
     if (!res ||
         !splitCapture(res->get_header_value("Content-Type"), res->body, parts) ||
         parts[1].size() < 4 || parts[1].compare(0, 2, "\xff\xd8") != 0 ||
-        parts[2].size() < 160 * 120 * sizeof(float))
+        parts[2].size() < thermal::RawBytes)
         return false;
     return writeCapturePair(base, parts[2], parts[1]);
 }

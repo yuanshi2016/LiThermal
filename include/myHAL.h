@@ -18,4 +18,4 @@ typedef enum {
     MODE_SYSTEM_SETTINGS,
 }current_mode_t;
 extern current_mode_t current_mode;         // 当前设备所处模式
-extern int last_encoder_direction;          // 记录编码器变化，用于亮度调节或相册
+extern int last_encoder_direction;          // 相册保留旋钮步数，主界面只取方向

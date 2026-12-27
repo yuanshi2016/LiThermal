@@ -36,15 +36,16 @@ int main()
     HAL::lv_loop();
 
     // No more UI callbacks may enqueue work. Join before asking the STC8 to cut power.
-    stopGallery();
+    const bool csvSaved = stopGallery();
     const bool videoSaved = videoPlayer.stop();
     const bool photoSaved = cameraWorker.stop();
     PowerManager_stop();
     const bool settingsSaved = settings_write(globalSettings);
     sync();
-    const bool ok = videoSaved && photoSaved && settingsSaved;
+    const bool ok = csvSaved && videoSaved && photoSaved && settingsSaved;
     if (!ok)
-        fprintf(stderr, "Save error: video=%d photo=%d settings=%d\n", videoSaved, photoSaved, settingsSaved);
+        fprintf(stderr, "Save error: video=%d photo=%d settings=%d csv=%d\n",
+                videoSaved, photoSaved, settingsSaved, csvSaved);
     if (global_poweroff_request)
     {
         camera_notice(ok ? "Power off" : "SAVE ERROR");

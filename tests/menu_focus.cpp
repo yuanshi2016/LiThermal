@@ -4,6 +4,7 @@
 #define LV_CONF_INCLUDE_SIMPLE
 #endif
 #include "../src/myHAL.cpp"
+#include "thermalPanel.h"
 #undef GALLERY_PATH
 #define GALLERY_PATH "."
 #include "../src/ui/menu/gallery.cpp"
@@ -63,16 +64,26 @@ static void rotate(int steps)
     pollControls(nullptr);
 }
 
-static void enter(bool pollWhileDown = true)
+static void holdEncoder()
 {
     events[3] = true;
     encoder_pressed = true;
     advance();
-    if (pollWhileDown)
-        pollControls(nullptr);
+}
+
+static void releaseEncoder()
+{
     encoder_pressed = false;
     advance();
     pollControls(nullptr);
+}
+
+static void enter(bool pollWhileDown = true)
+{
+    holdEncoder();
+    if (pollWhileDown)
+        pollControls(nullptr);
+    releaseEncoder();
 }
 
 static void checkGroup(current_mode_t mode, unsigned size)
@@ -123,7 +134,10 @@ static void checkMenus()
         enter();
     auto *reset = lv_group_get_focused(lv_group_get_default());
     assert(!strcmp(lv_label_get_text(lv_obj_get_child(reset, 0)), "再按1次后恢复"));
-    key(1);
+    holdEncoder();
+    pollControls(nullptr);
+    events[1] = true; // Cancel the final reset before LVGL processes release.
+    releaseEncoder();
     checkGroup(MODE_MAINPAGE, 0);
     advance(250);
     assert(lv_obj_is_valid(reset) && !lv_obj_get_group(reset));
@@ -132,14 +146,10 @@ static void checkMenus()
 
     // A held button must not select the first item on the next page.
     openMenu();
-    events[3] = true;
-    encoder_pressed = true;
-    advance();
+    holdEncoder();
     key(1);
     openMenu();
-    encoder_pressed = false;
-    advance();
-    pollControls(nullptr);
+    releaseEncoder();
     checkGroup(MODE_MAINMENU, 3);
     rotate(1);
     enter();
@@ -150,23 +160,202 @@ static void checkMenus()
     checkGroup(MODE_MAINPAGE, 0);
 }
 
-static void checkGallery()
+template<typename Ready>
+static void waitGallery(Ready ready)
 {
-    uint8_t pixels[8 * 8 * 3]{};
-    assert(tje_encode_to_file("CAP00000.jpeg", 8, 8, 3, pixels));
-    openMenu();
-    enter();
-    checkGroup(MODE_GALLERY, 0);
-    for (int i = 0; i < 2000 && (current_state != GALLERY_STATE_LIST || dirty[centerObject()]); ++i)
+    for (int i = 0; i < 2000 && !ready(); ++i)
     {
         advance();
         usleep(1000);
     }
-    assert(current_state == GALLERY_STATE_LIST && !dirty[centerObject()]);
+    assert(ready());
+    checkGroup(MODE_GALLERY, 0);
+}
+
+static void waitCard(int id)
+{
+    assert(!review.visible() && !deleteButton);
+    waitGallery([] { return current_state == GALLERY_STATE_LIST && !dirty[centerObject()]; });
+    assert(image_src_id[centerObject()] == id);
+}
+
+static void writeRaw(const char *path, float temperature)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &temperature, sizeof(bits));
+    std::string raw(thermal::RawBytes, '\0');
+    for (size_t i = 0; i < raw.size(); ++i)
+        raw[i] = char(bits >> ((i % 4) * 8));
+    FILE *file = std::fopen(path, "wb");
+    assert(file && std::fwrite(raw.data(), 1, raw.size(), file) == raw.size());
+    assert(std::fclose(file) == 0);
+}
+
+static void checkPanel(int x, int y)
+{
+    checkGroup(MODE_GALLERY, 0);
+    assert(current_state == GALLERY_STATE_FULLSCREEN && fullscreen && !deleteButton);
+    assert(review.visible() && !review.exporting());
+    const auto region = thermal::panelRegion();
+    assert(region.x == x && region.y == y && region.w == 32 && region.h == 24);
+}
+
+static void openRaw()
+{
+    enter();
+    waitGallery([] { return fullscreen && !playing; });
+    assert(!review.visible() && lv_obj_get_child_cnt(fullscreen) == 1);
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(fullscreen, 0)), "F3  RAW"));
+    key(2);
+}
+
+static void checkReview()
+{
+    openRaw();
+    checkPanel(64, 48);
+    // One burst advances focus just once, but all detents reach the edited axis.
+    rotate(8);
+    enter(false);
+    rotate(-5);
+    checkPanel(64, 43);
+    rotate(30);
+    checkPanel(64, 51);
+    key(1);
+    checkPanel(64, 48);
+    rotate(-8);
+    enter();
+    rotate(6);
+    enter();
+    checkPanel(70, 48);
+    enter();
+    rotate(-3);
+    checkPanel(67, 48);
+    events[1] = true;
+    enter(); // F2 and Enter in a single HAL tick must undo the uncommitted edit.
+    checkPanel(70, 48);
+    enter();
+    rotate(-8);
+    checkPanel(62, 48);
+    events[2] = true;
+    key(1); // Simultaneous F2 and F3 also favor Undo.
+    checkPanel(70, 48);
+
+    for (int i = 0; i < 4; ++i)
+        rotate(8);
+    enter(); // Set reference and reopen with the committed rectangle.
+    assert(review.baseline() && review.baseline()->source.id == 2);
+    checkPanel(70, 48);
+    enter();
+    rotate(3);
+    checkPanel(73, 48);
+    key(2); // Leaving via F3 must not carry a tentative edit to the next photo.
+    assert(!review.visible() && fullscreen && !deleteButton);
+    key(2);
+    checkPanel(70, 48);
+    key(1);
+    assert(!review.visible() && fullscreen);
+    key(1);
+    waitCard(2);
+
+    rotate(8);
+    waitCard(1);
+    openRaw();
+    checkPanel(70, 48);
+    for (int i = 0; i < 5; ++i)
+        rotate(8);
+    enter(); // Compare requires a second, distinct press.
+    assert(!thermal::panelComparing());
+    key(1);
+    checkPanel(70, 48);
+    assert(!thermal::panelComparing());
+    enter(false);
+    assert(!thermal::panelComparing());
+    enter();
+    assert(thermal::panelComparing());
+    key(1);
+    assert(!review.visible() && !thermal::panelComparing() && fullscreen);
+    enter();
+    waitCard(1);
+    rotate(-8);
+    waitCard(2);
+    assert(photos == 2 && !resets);
+    puts("PASS HAL RAW navigation, fast turns, apply, F2 undo, matched-view confirmation and exit");
+}
+
+static void checkDeleteCancellation()
+{
+    key(2);
+    checkGroup(MODE_GALLERY, 1);
+    // Close and reopen between encoder samples. Even if the hardware has
+    // already gone up, the next LVGL release belongs to the previous button.
+    for (bool released : {false, true})
+    {
+        holdEncoder();
+        pollControls(nullptr);
+        if (released)
+            encoder_pressed = false;
+        key(1);
+        waitCard(2);
+        key(2);
+        releaseEncoder();
+        assert(deleteButton && !strcmp(lv_label_get_text(lv_obj_get_child(deleteButton, 0)), "删除"));
+    }
+    key(1);
+    waitCard(2);
+
+    // The encoder timer may run first after F2, F3 or a turn has arrived.
+    // None of those releases may execute the armed destructive click.
+    for (int cancel : {1, 2, 0})
+    {
+        key(2);
+        enter();
+        assert(deleteButton && !strcmp(lv_label_get_text(lv_obj_get_child(deleteButton, 0)), "确认删除"));
+        holdEncoder();
+        pollControls(nullptr);
+        if (cancel)
+            events[cancel] = true;
+        else
+            encoder_new_move = 8;
+        releaseEncoder();
+        waitCard(cancel ? 2 : 1);
+        assert(access("CAP00002.jpeg", F_OK) == 0 && access("CAP00002.raw", F_OK) == 0);
+    }
+    rotate(-8);
+    waitCard(2);
+    assert(review.baseline() && photos == 2);
+    puts("PASS stale presses and queued cancellation before a destructive release");
+}
+
+static void checkGallery()
+{
+    uint8_t pixels[8 * 8 * 3]{};
+    assert(tje_encode_to_file("CAP00000.jpeg", 8, 8, 3, pixels));
+    assert(tje_encode_to_file("CAP00001.jpeg", 8, 8, 3, pixels));
+    assert(tje_encode_to_file("CAP00002.jpeg", 8, 8, 3, pixels));
+    writeRaw("CAP00001.raw", 26.5f);
+    writeRaw("CAP00002.raw", 19.0f);
+    openMenu();
+    enter();
+    waitCard(2);
+    checkReview();
+    checkDeleteCancellation();
+    // F3 in the list must still open Delete, including on a RAW-capable card.
     key(2);
     checkGroup(MODE_GALLERY, 1);
     key(1);
-    checkGroup(MODE_GALLERY, 0);
+    waitCard(2);
+    assert(access("CAP00002.raw", F_OK) == 0 && review.baseline());
+    key(2);
+    enter();
+    assert(deleteButton && access("CAP00002.jpeg", F_OK) == 0);
+    enter(false);
+    waitCard(1);
+    assert(!review.baseline() && access("CAP00002.jpeg", F_OK) != 0 && access("CAP00002.raw", F_OK) != 0);
+    key(2);
+    enter();
+    enter();
+    waitCard(0);
+    assert(access("CAP00001.jpeg", F_OK) != 0 && access("CAP00001.raw", F_OK) != 0);
     key(2);
     enter();
     assert(deleteButton && access("CAP00000.jpeg", F_OK) == 0);
@@ -177,7 +366,7 @@ static void checkGallery()
     assert(photos == 2 && access("CAP00000.jpeg", F_OK) != 0);
     enter();
     assert(photos == 3);
-    stopGallery();
+    assert(stopGallery());
 }
 
 int main()
