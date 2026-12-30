@@ -1,0 +1,40 @@
+#!/bin/sh
+# This is PID 1 inside a disposable, device-free QEMU guest only.
+[ "$$" = 1 ] && [ -f /lithermal-vm ] || exit 1
+export PATH=/bin
+mount -t proc proc /proc || exit 1
+mount -t sysfs sysfs /sys || exit 1
+mount -t devtmpfs none /dev || exit 1
+[ -d /sys/class/udc/dummy_udc.0 ] || exit 1
+(
+set -e
+mount -t configfs configfs /sys/kernel/config
+cd /sys/kernel/config/usb_gadget
+mkdir g1
+cd g1
+echo 0x18d1 > idVendor
+echo 0xd002 > idProduct
+mkdir strings/0x409
+echo Virtual > strings/0x409/manufacturer
+echo Tina > strings/0x409/product
+echo 0000 > strings/0x409/serialnumber
+mkdir configs/c.1
+mkdir configs/c.1/strings/0x409
+mkdir functions/ffs.adb functions/ffs.mtp
+mkdir /dev/adb /dev/mtp
+mount -t functionfs adb /dev/adb
+mount -t functionfs mtp /dev/mtp
+ln -s "$PWD/functions/ffs.adb" configs/c.1/ffs.adb
+ln -s "$PWD/functions/ffs.mtp" configs/c.1/ffs.mtp
+insmod /usb_f_uvc.ko
+cat /sys/module/usb_f_uvc/version
+cd /
+case "$(cat /proc/cmdline)" in
+    *dummy_hcd.is_high_speed=0*) /test full ;;
+    *) /test high ;;
+esac
+)
+if [ "$?" = 0 ]; then echo VM-PASS; else echo VM-FAIL; fi
+poweroff -f
+sleep 1
+reboot -f

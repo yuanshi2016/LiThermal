@@ -17,7 +17,7 @@ printf 'SDK %s\n' "$sdk_rev"
 if [[ -n "${LITHERMAL_APP_REV:-}" ]]; then
     app_rev=$(git -C "$src" rev-parse --verify "$LITHERMAL_APP_REV^{commit}")
     mkdir "$work/source"
-    git -C "$src" archive "$app_rev" -- include libs linux_include rlottie_inc src tests toolchain.cmake tools/tina_image.py |
+    git -C "$src" archive "$app_rev" -- include libs linux_include rlottie_inc src tests toolchain.cmake tools/tina_image.py tools/tina/uvc_pump.h |
         tar -xf - -C "$work/source"
     src="$work/source"
     printf 'Application %s\n' "$app_rev"

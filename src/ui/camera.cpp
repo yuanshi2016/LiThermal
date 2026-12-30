@@ -90,7 +90,15 @@ static lv_obj_t *makeLabel(lv_obj_t *parent, lv_align_t align, int y)
 }
 
 
-static lv_obj_t *controlLabel, *storageLabel, *alarmLabel, *peakLabel;
+static lv_obj_t *controlLabel, *storageLabel, *alarmLabel, *peakLabel, *usbLabel;
+static device::UsbStatus usbStatus;
+
+void camera_usb_status(const device::UsbStatus &status)
+{
+    usbStatus = status;
+}
+
+static bool usbSwitching() { return usbStatus.state == device::UsbState::Switching; }
 static ThermalMonitor monitor;
 void camera_reset_peak() { monitor.resetPeak(); }
 static CameraControlState controlState = CameraControlState::Idle;
@@ -116,6 +124,68 @@ static void indicate(lv_obj_t *label, const char *text)
         lv_label_set_text(label, text);
     if (lv_obj_has_flag(label, LV_OBJ_FLAG_HIDDEN))
         lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void updateUsbIndicator(bool live)
+{
+    using device::UsbMode;
+    using device::UsbState;
+    const bool screen = usbStatus.mode == UsbMode::Screen;
+    const bool failed = usbStatus.state == UsbState::RestoreFailed || usbStatus.state == UsbState::Failed;
+    if (!live || (!failed && !usbSwitching() && usbStatus.mode == UsbMode::Mtp))
+    {
+        indicate(usbLabel, "");
+        return;
+    }
+
+    // Keep the privacy warning visible even before the host starts reading.
+    // FPS belongs in the tools page, not in a constantly changing overlay.
+    const char *text = screen ? (usbStatus.temperature ? "SCREEN+TEMP" : "USB SCREEN") :
+                              (usbStatus.temperature ? "USB+TEMP" : "USB");
+    if (failed)
+        text = usbStatus.state == UsbState::RestoreFailed ? "MTP ERROR" : "USB ERROR";
+    else if (usbSwitching())
+        text = "USB...";
+    indicate(usbLabel, text);
+    const bool streaming = usbStatus.state == UsbState::Streaming && !usbStatus.blank;
+    const auto color = lv_color_hex(failed || screen ? 0xff937f : streaming ? 0x8cead5 : 0xffca84);
+    if (lv_obj_get_style_text_color(usbLabel, LV_PART_MAIN).full != color.full)
+        lv_obj_set_style_text_color(usbLabel, color, 0);
+
+    // Reserve a 100x21 slot below the top status row or above the bottom
+    // one. Give temperature labels room on either side of their markers.
+    static unsigned corner;
+    const auto &t = uiTemperature.value;
+    auto penalty = [&](unsigned index) {
+        const bool right = index & 1, bottom = index & 2;
+        auto near = [&](const auto &p) {
+            return (bottom ? p.positionY >= .55f : p.positionY <= .40f) &&
+                   (right ? p.positionX >= .40f : p.positionX <= .60f);
+        };
+        if (uiTemperature.state == TemperatureState::Valid &&
+            ((globalSettings.enableMaxValueDisplay && near(t.MaxTemperaturePoint)) ||
+             (globalSettings.enableMinValueDisplay && near(t.MinTemperaturePoint))))
+            return 2;
+        const auto graph = globalSettings.graphPos;
+        return int(globalSettings.enableGraph && (graph >= 2) == bottom &&
+                   (globalSettings.graphSize || (graph == 1 || graph == 2) == right));
+    };
+    auto best = corner;
+    auto score = penalty(best);
+    for (unsigned i = 0; i < 4 && score; ++i)
+    {
+        const auto candidate = penalty(i);
+        if (candidate < score)
+        {
+            best = i;
+            score = candidate;
+        }
+    }
+    if (corner != best)
+    {
+        corner = best;
+        lv_obj_set_pos(usbLabel, corner & 1 ? 216 : 4, corner & 2 ? 176 : 26);
+    }
 }
 
 static const char *photoError(StorageError error)
@@ -215,6 +285,8 @@ void camera_ui_init()
     lv_obj_set_style_text_color(alarmLabel, lv_color_white(), 0);
     peakLabel = indicator(LV_ALIGN_TOP_MID, 0);
     lv_obj_set_style_text_color(peakLabel, lv_color_hex(0x8cead5), 0);
+    usbLabel = indicator(LV_ALIGN_TOP_LEFT, 4);
+    lv_obj_set_y(usbLabel, 26);
 }
 
 void camera_notice(const char *text)
@@ -232,6 +304,8 @@ static bool exporting;
 
 void camera_export_diagnostics()
 {
+    if (usbSwitching())
+        return;
     diagnostics.boot = startupStats();
     diagnostics.system = systemStats(monotonicMs());
     if (exporting)
@@ -469,6 +543,7 @@ void camera_ui_update()
     }
     monitor.update(uiTemperature, video.session, monotonicMs(), globalSettings);
     updateIndicators(events, live, now);
+    updateUsbIndicator(live);
     updateDiagnostics(previous, events, now, !covered, fresh);
     if (video.timelineError)
     {
@@ -536,13 +611,19 @@ void camera_ui_update()
 
 bool camera_media_busy()
 {
-    return cameraWorker.capturePending() || video.recording == RecordState::Starting ||
+    return usbSwitching() || cameraWorker.capturePending() || video.recording == RecordState::Starting ||
            video.recording == RecordState::Recording || video.recording == RecordState::Stopping;
+}
+
+bool camera_usb_busy()
+{
+    // A confirmed gallery deletion can outlive the gallery itself.
+    return exporting || camera_media_busy() || galleryIndexBusy();
 }
 
 static bool canCapture()
 {
-    if (!video.fresh(monotonicMs()))
+    if (usbSwitching() || !video.fresh(monotonicMs()))
         return false;
     if (galleryIndexBusy())
     {

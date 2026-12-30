@@ -50,8 +50,8 @@ public:
     void start(const std::string &url);
     bool stop();
     VideoStatus poll();
-    // Hiding stops BGRA conversion and display handoff only. Sessions and
-    // recordings remain live. Repeated calls with the same value are cheap.
+    // Hiding stops display handoff. Only an active enhanced USB stream can
+    // still request BGRA conversion. Sessions and recordings remain live.
     void setPreviewVisible(bool visible);
     // Display only. Each control ranges from 0 to 100, neutral at 50.
     void setPreviewTone(unsigned brightness, unsigned contrast);

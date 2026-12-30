@@ -1,5 +1,6 @@
 #include "videoPlayer.h"
 #include "runtimeStats.h"
+#include "usbFeed.h"
 #include <unistd.h>
 #include <algorithm>
 #include <cinttypes>
@@ -202,20 +203,35 @@ void VideoPlayer::run(const std::string &url)
                 const unsigned view = previewEpoch;
                 const bool visible = !(view & 1u);
                 const uint64_t received = monotonicMs();
+                const unsigned stream = usb::feed.current();
+                const auto source = usb::Feed::source(stream);
+                const bool convert = visible || source == device::UsbMode::Enhanced;
+                if (source == device::UsbMode::Module)
+                {
+                    // Reuse the decoder's private write slot before applying
+                    // any local filters if compressed passthrough is unsuitable.
+                    const auto *packet = codec.moduleJpeg();
+                    if (packet && codec.packetBytes() <= 256*1024 && !usb::feed.needsPixels(stream))
+                        usb::feed.publish(stream, packet, codec.packetBytes(), received, true);
+                    else if (codec.modulePixels(buffers[writing], sizeof(buffers[writing])))
+                        usb::feed.publish(stream, buffers[writing], PreviewBytes, received);
+                }
                 if (first)
                     startupMark(StartupStage::Decoded, received);
                 const unsigned quality = previewQuality.load();
-                const bool timeConversion = timed || (visible && PreviewQuality::unpack(quality).superResolution);
+                const bool timeConversion = timed || (convert && PreviewQuality::unpack(quality).superResolution);
                 const uint64_t decodedAt = timeConversion ? av_gettime_relative() : 0;
-                if (visible)
+                if (convert)
                 {
                     if (!codec.convert(buffers[writing], sizeof(buffers[writing]), quality, received, view,
                                        budget.allow(received, view)))
                         break;
                     tone.apply(buffers[writing], previewTone.load(std::memory_order_relaxed));
+                    if (source == device::UsbMode::Enhanced)
+                        usb::feed.publish(stream, buffers[writing], PreviewBytes, received);
                 }
-                const uint64_t convertUs = timeConversion && visible ? av_gettime_relative() - decodedAt : 0;
-                if (visible)
+                const uint64_t convertUs = timeConversion && convert ? av_gettime_relative() - decodedAt : 0;
+                if (convert)
                     budget.account(received, convertUs, codec.fusion());
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -237,7 +253,7 @@ void VideoPlayer::run(const std::string &url)
                         counters.reused += codec.path() == VideoCodec::Path::Reused;
                         counters.decodeUs += decodeUs;
                         counters.maxDecodeUs = std::max(counters.maxDecodeUs, decodeUs);
-                        if (visible)
+                        if (convert)
                         {
                             ++counters.converted;
                             counters.convertUs += convertUs;

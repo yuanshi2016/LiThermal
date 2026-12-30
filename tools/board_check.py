@@ -45,6 +45,19 @@ probe() {
 for n in fb0 disp g2d ion ttyS3; do probe "$n" /dev -c; done
 for n in event0 event2; do probe "$n" /dev/input -c; done
 probe usb0 /sys/class/net -d
+# Optional P8 checks. Never echo the controller name or module metadata.
+m=/sys/module/usb_f_uvc
+if [ -x /sys/module ] && [ ! -d "$m" ]; then
+    echo uvc=0
+elif read -r version <"$m/version"; then
+    if [ "$version" = lithermal-5 ]; then echo uvc=1; else echo uvc=0; fi
+fi
+g=/sys/kernel/config/usb_gadget/g1
+if read -r bound <"$g/UDC"; then
+    if [ -n "$bound" ] && [ -L "$g/configs/c.1/ffs.mtp" ] && [ -L "$g/configs/c.1/ffs.adb" ]; then
+        echo usb_files=1
+    else echo usb_files=0; fi
+fi
 fb=/sys/class/graphics/fb0
 if read -r bpp <"$fb/bits_per_pixel"; then echo "bpp=$bpp"; fi
 if read -r mode <"$fb/mode"; then echo "mode=$mode"; fi
@@ -94,7 +107,8 @@ for _lib in ("libuapi.so", "librlottie.so.0", "libavcodec.so.58", "libavformat.s
              "libavutil.so.56", "libswscale.so.5"):
     REQUIRED[_lib] = _lib
 OPTIONAL = {"BSOD": "UDISK/BSOD", "settings.dat": "UDISK/settings.dat", "DCIM": "UDISK/DCIM",
-            "running": "LiThermal 运行中"}
+            "running": "LiThermal 运行中", "uvc": "P8 摄像头驱动匹配",
+            "usb_files": "MTP 和 ADB 已配置"}
 
 
 class CheckError(Exception):

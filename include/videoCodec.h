@@ -48,6 +48,15 @@ public:
                  uint64_t frameMs = 0, unsigned epoch = 0, bool allowFusion = true);
     PreviewFusion fusion() const { return preview.fusion(); }
     EncodedFrame referenceFrame(bool first) const;
+    // Valid only on the decoder thread until the next readFrame().
+    const uint8_t *moduleJpeg() const
+    {
+        return packet && decoder && decoder->codec_id == AV_CODEC_ID_MJPEG ? packet->data : nullptr;
+    }
+    bool modulePixels(uint8_t *pixels, size_t capacity)
+    {
+        return output && plain.convert(*output, pixels, capacity, 0, 0, 0, false);
+    }
     unsigned packetBytes() const
     {
         return packet && packet->size > 0 ? static_cast<unsigned>(packet->size) : 0;
@@ -66,7 +75,7 @@ private:
     Input mode = Input::File;
     Path decodedBy = Path::Software;
     bool triedCedar = false;
-    PreviewFilter preview;
+    PreviewFilter preview, plain;
     int streamIndex = -1;
     int64_t deadline = 0;
     static int interrupt(void *opaque);

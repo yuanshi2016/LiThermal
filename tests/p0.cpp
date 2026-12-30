@@ -36,6 +36,7 @@ bool CameraUtils::checkCameraConnection()
 }
 bool CameraUtils::setCameraIP() { return true; }
 void CameraUtils::initHTTPClient() {}
+bool CameraUtils::readPlane(std::string &, const std::atomic<bool> &) { return false; }
 bool CameraUtils::setCenterMeasure(bool) { return true; }
 bool CameraUtils::set4117Cursor(bool, bool) { return true; }
 bool CameraUtils::setColorPalette(int) { ++paletteWrites; return true; }

@@ -2,6 +2,7 @@
 // decoder produces the reference pixels on both host and ARM FFmpeg builds.
 #include "cameraUtils.h"
 #include "videoPlayer.h"
+#include "usbFeed.h"
 #include <algorithm>
 #include <cassert>
 #include <climits>
@@ -144,6 +145,20 @@ int main()
     const auto stats = videoPlayer.stats();
     assert(stats.srSkipped && !stats.srRejected && !stats.srMerged);
     videoPlayer.setPreviewVisible(false);
+    usb::Feed::Frame frame;
+    const auto old = usb::feed.start(device::UsbMode::Module, frame);
+    waitFor([&] { return usb::feed.take(frame); });
+    assert(frame.received && frame.jpeg && frame.data.size() == jpeg.size() && !memcmp(frame.data.data(), jpeg.data(), jpeg.size()));
+    assert(!videoPlayer.poll().newFrame);
+    usb::feed.requirePixels(); // module without self-contained MJPEG tables
+    waitFor([&] { return usb::feed.take(frame) && !frame.jpeg && frame.data == raw; });
+    assert(!videoPlayer.poll().newFrame);
+    usb::feed.start(device::UsbMode::Enhanced, frame);
+    assert(!usb::feed.publish(old, (const uint8_t *)jpeg.data(), jpeg.size(), monotonicMs(), true));
+    waitFor([&] { return usb::feed.take(frame) && frame.data == enhanced; });
+    assert(!videoPlayer.poll().newFrame);
+    usb::feed.stop();
+    puts("PASS both USB sources with a hidden local preview and a concurrent recording");
     videoPlayer.setPreviewQuality({});
     assert(!videoPlayer.poll().newFrame);
     videoPlayer.setPreviewVisible(true);

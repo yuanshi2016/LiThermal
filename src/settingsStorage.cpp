@@ -1,4 +1,5 @@
 #include "settingsStorage.h"
+#include "utils/checksum.h"
 #include "cameraUtils.h"
 #include "powerPolicy.h"
 #include <atomic>
@@ -53,18 +54,6 @@ settingsStorage_t defaults()
     return s;
 }
 
-uint32_t crc32(const unsigned char *bytes, size_t size)
-{
-    uint32_t crc = 0xffffffff;
-    for (size_t i = 0; i < size; ++i)
-    {
-        crc ^= bytes[i];
-        for (int bit = 0; bit < 8; ++bit)
-            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
-}
-
 uint32_t word(const Bytes &data, size_t offset)
 {
     uint32_t value;
@@ -80,7 +69,7 @@ Bytes encode(const settingsStorage_t &settings)
     const uint32_t header[] = {Magic, Version, ExtraBytes};
     memcpy(data.data() + LegacySize, header, sizeof(header));
     memcpy(data.data() + PrefixSize, values + LegacySize, ExtraBytes);
-    const auto checksum = crc32(data.data(), RecordSize - 4);
+    const auto checksum = checksum::crc32(data.data(), RecordSize - 4);
     memcpy(data.data() + RecordSize - 4, &checksum, 4);
     return data;
 }
@@ -145,7 +134,7 @@ File readRecord(const char *path, settingsStorage_t &out, RecordStamp *stamp = n
         if (version > Version)
             return File::Unsupported; // Never overwrite a newer settings record.
         if (!version || count != extensionLengths[version] || n != PrefixSize + count + 4 ||
-            word(data, n - 4) != crc32(data.data(), n - 4))
+            word(data, n - 4) != checksum::crc32(data.data(), n - 4))
             return File::Damaged;
         memcpy(values + LegacySize, data.data() + PrefixSize, count);
     }

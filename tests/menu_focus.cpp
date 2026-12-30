@@ -11,6 +11,7 @@
 #include "../src/ui/menu/gallery.cpp"
 #define TJE_IMPLEMENTATION
 #include "utils/tiny_jpeg.h"
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -52,10 +53,28 @@ void CameraWorker::requestSettingsSave(const settingsStorage_t &) { ++saves; }
 void CameraWorker::requestCalibration() { ++calibrations; }
 void settings_default() { ++resets; }
 void camera_take_photo_from_stream() { ++photos; }
+static device::UsbStatus simulatedUsb, indicatedUsb;
+void camera_usb_status(const device::UsbStatus &status) { indicatedUsb = status; }
 void camera_ui_update() {}
 void camera_reset_peak() { ++peakResets; }
 void camera_record_toggle_dump_stream() { assert(false); }
 bool camera_media_busy() { return false; }
+static bool usbBusy;
+static unsigned switches;
+bool camera_usb_busy() { return usbBusy; }
+namespace usb
+{
+Camera camera;
+device::UsbStatus Camera::status() { return simulatedUsb; }
+bool Camera::stop() { return true; }
+bool Camera::request(device::UsbRequest next)
+{
+    assert(!usbBusy);
+    ++switches;
+    simulatedUsb = {next.mode, device::UsbState::Switching, next.temperature};
+    return true;
+}
+}
 void camera_save_error(const char *) { assert(false); }
 void camera_notice(const char *message)
 {
@@ -74,7 +93,7 @@ void PowerManager_init() { abort(); }
 void Backlight_init() { abort(); }
 bool sunxifb_init(uint32_t) { abort(); }
 void sunxifb_exit() { abort(); }
-void sunxifb_flush(lv_disp_drv_t *, const lv_area_t *, lv_color_t *) { abort(); }
+void sunxifb_flush(lv_disp_drv_t *d, const lv_area_t *, lv_color_t *) { lv_disp_flush_ready(d); }
 void sunxifb_get_sizes(uint32_t *, uint32_t *) { abort(); }
 void *sunxifb_alloc(size_t, char *) { abort(); }
 void sunxifb_free(void **, char *) { abort(); }
@@ -341,6 +360,16 @@ static void checkDeleteCancellation()
         releaseEncoder();
         assert(deleteButton && !strcmp(lv_label_get_text(lv_obj_get_child(deleteButton, 0)), "删除"));
     }
+    // Recovery can begin after an armed press but before LVGL handles the
+    // release. The encoder runs before pollControls in this sequence.
+    enter();
+    assert(!strcmp(lv_label_get_text(lv_obj_get_child(deleteButton, 0)), "确认删除"));
+    holdEncoder();
+    pollControls(nullptr);
+    simulatedUsb.state = device::UsbState::Switching;
+    releaseEncoder();
+    assert(deleteButton && current_state == GALLERY_STATE_MENU && access("CAP00002.jpeg", F_OK) == 0);
+    simulatedUsb = {};
     key(1);
     waitCard(2);
 
@@ -466,6 +495,68 @@ static void checkTools()
     puts("PASS F3 tools entry, live adjustment, commit, reset, undo and held Enter isolation");
 }
 
+static void checkUsb()
+{
+    using device::UsbMode;
+    using device::UsbState;
+    const auto taken = photos, written = saves, exported = diagnosticsRequests;
+    openMenu();
+    key(2);
+    rotate(6);
+    enter();
+    rotate(3);
+    enter(); // screen
+    rotate(2);
+    enter(); // review
+    usbBusy = true;
+    enter(); // a newly busy camera must invalidate the review
+    assert(!switches);
+    usbBusy = false;
+    pollControls(nullptr);
+    rotate(-2);
+    enter();
+    rotate(2);
+    enter();
+    assert(!switches);
+    enter();
+    assert(switches == 1 && indicatedUsb.mode == UsbMode::Screen && indicatedUsb.state == UsbState::Switching);
+    key(2);
+    key(1);
+    rotate(-3);
+    enter();
+    enter();
+    checkGroup(MODE_DEVICE_TOOLS, 0);
+    assert(switches == 1 && taken == photos && written == saves && exported == diagnosticsRequests);
+    simulatedUsb = {UsbMode::Screen, UsbState::Streaming, false, 120};
+    usb::Feed::Frame image;
+    usb::feed.start(UsbMode::Screen, image);
+    pollControls(nullptr);
+    assert(indicatedUsb.state == UsbState::Streaming && indicatedUsb.fps10 == 120);
+    lv_refr_now(nullptr);
+    assert(usb::feed.take(image) && image.data.size() == PreviewBytes);
+    assert(std::any_of(image.data.begin(), image.data.end(), [](uint8_t x) { return x; }));
+    enter();
+    enter();
+    assert(switches == 2 && indicatedUsb.mode == UsbMode::Mtp && indicatedUsb.state == UsbState::Switching);
+    usb::feed.stop();
+    key(2);
+    checkGroup(MODE_DEVICE_TOOLS, 0);
+    simulatedUsb = {UsbMode::Mtp, UsbState::RestoreFailed};
+    usbBusy = true;
+    enter();
+    enter();
+    assert(switches == 2);
+    usbBusy = false;
+    enter();
+    assert(switches == 2 && indicatedUsb.state == UsbState::RestoreFailed);
+    enter();
+    assert(switches == 3 && indicatedUsb.state == UsbState::Switching && indicatedUsb.mode == UsbMode::Mtp);
+    simulatedUsb = {};
+    key(2);
+    checkGroup(MODE_MAINPAGE, 0);
+    puts("PASS USB input interlock, busy cancellation, LVGL flush and MTP recovery retry");
+}
+
 static void pollSteps(int count)
 {
     while (count-- > 0)
@@ -532,7 +623,7 @@ static void checkPower()
     assert(!HAL::screenBlank() && taken == photos);
     openMenu();
     key(2);
-    rotate(-1);
+    rotate(5); // Diagnostics keeps its original index before the new USB entry.
     enter();
     rotate(2);
     enter();
@@ -738,7 +829,7 @@ int main()
     display.hor_res = PreviewWidth;
     display.ver_res = PreviewHeight;
     display.draw_buf = &buf;
-    display.flush_cb = [](lv_disp_drv_t *d, const lv_area_t *, lv_color_t *) { lv_disp_flush_ready(d); };
+    display.flush_cb = flushDisplay;
     auto *screen = lv_disp_drv_register(&display);
     assert(screen);
     static lv_indev_drv_t input;
@@ -753,6 +844,7 @@ int main()
     checkMenus();
     checkGallery();
     checkTools();
+    checkUsb();
     checkPower();
     checkInputLoss();
     advance(1200);

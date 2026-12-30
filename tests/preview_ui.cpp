@@ -24,6 +24,7 @@ CameraUtils cameraUtils;
 bool CameraUtils::checkCameraConnection() { return true; }
 bool CameraUtils::setCameraIP() { return true; }
 void CameraUtils::initHTTPClient() {}
+bool CameraUtils::readPlane(std::string &, const std::atomic<bool> &) { return false; }
 bool CameraUtils::setCenterMeasure(bool) { return true; }
 bool CameraUtils::set4117Cursor(bool, bool) { return true; }
 bool CameraUtils::setColorPalette(int value) { return value != 5; }
@@ -39,11 +40,13 @@ TemperatureSample CameraUtils::getTemperature()
     sample.receivedMs = monotonicMs();
     sample.value.maxTemperature = 28.5f;
     sample.value.minTemperature = -1.2f;
+    sample.value.MaxTemperaturePoint = {.05f, .15f};
     return sample;
 }
 
 void waitboot_on_frame() {}
-bool galleryIndexBusy() { return false; }
+static bool indexing;
+bool galleryIndexBusy() { return indexing; }
 static int filenames;
 static bool covered, blanked, batteryWarning, failTarget;
 bool HAL::screenBlank() { return blanked; }
@@ -60,7 +63,7 @@ CaptureTarget allocateCaptureTarget()
         return clipName(++filenames);
     return ++filenames == 1 ? "video" : "photo";
 }
-extern lv_obj_t *crosshairs_max_obj;
+extern lv_obj_t *crosshairs_max_obj, *crosshairs_label_max;
 
 template<class F>
 static void until(F condition)
@@ -83,6 +86,18 @@ static bool shows(lv_obj_t *obj, const char *text)
 {
     return obj && lv_obj_check_type(obj, &lv_label_class) && !hidden(obj) &&
            !strcmp(lv_label_get_text(obj), text);
+}
+
+static void checkSeparate(lv_obj_t *indicator, lv_obj_t *other)
+{
+    lv_obj_update_layout(indicator);
+    lv_obj_update_layout(other);
+    lv_area_t a{}, b{};
+    lv_obj_get_coords(indicator, &a);
+    lv_obj_get_coords(other, &b);
+    assert(!hidden(indicator) && !hidden(other));
+    assert(a.x1 >= 0 && a.x2 < PreviewWidth && a.y1 >= 0 && a.y2 < PreviewHeight);
+    assert(a.x2 < b.x1 || b.x2 < a.x1 || a.y2 < b.y1 || b.y2 < a.y1);
 }
 
 static void checkSleepingFailure()
@@ -402,6 +417,7 @@ int main(int argc, char **argv)
     auto *preview = lv_obj_get_child(lv_scr_act(), 0);
     auto *status = lv_obj_get_child(lv_layer_top(), 0);
     auto *dot = lv_obj_get_child(lv_layer_top(), 1);
+    auto *sharing = lv_obj_get_child(lv_layer_top(), 6);
     auto labelIs = [&](const char *text) {
         return !hidden(status) && !strcmp(lv_label_get_text(status), text);
     };
@@ -412,7 +428,7 @@ int main(int argc, char **argv)
     ui_crosshairs_create();
     cameraWorker.start();
     camera_ui_update();
-    assert(labelIs("VIDEO OFFLINE") && hidden(preview));
+    assert(labelIs("VIDEO OFFLINE") && hidden(preview) && hidden(sharing));
     if (argc == 1)
         checkSleepingFailure();
 
@@ -439,9 +455,36 @@ int main(int argc, char **argv)
     until([&] { return !hidden(alarm) && !hidden(peak); });
     assert(!strcmp(lv_label_get_text(alarm), "HIGH + LOW"));
     assert(!strcmp(lv_label_get_text(peak), "PEAK 28.5 °C"));
+    using device::UsbMode;
+    using device::UsbState;
+    indexing = true;
+    assert(camera_usb_busy());
+    indexing = false;
+    assert(!camera_usb_busy());
+    camera_usb_status({UsbMode::Mtp, UsbState::Switching});
+    camera_take_photo_from_stream();
+    camera_record_toggle_dump_stream();
+    camera_export_diagnostics();
+    assert(!filenames && camera_media_busy());
+    camera_usb_status({UsbMode::Mtp, UsbState::RestoreFailed});
+    camera_ui_update();
+    assert(shows(sharing, "MTP ERROR") && !camera_usb_busy());
+    camera_usb_status({UsbMode::Module, UsbState::Waiting});
+    camera_ui_update();
+    assert(shows(sharing, "USB"));
+    camera_usb_status({UsbMode::Enhanced, UsbState::Streaming, true});
+    camera_ui_update();
+    assert(shows(sharing, "USB+TEMP"));
+    camera_usb_status({UsbMode::Screen, UsbState::Connected});
+    camera_ui_update();
+    assert(shows(sharing, "USB SCREEN"));
+    camera_usb_status({UsbMode::Screen, UsbState::Streaming, true, 125});
     globalSettings.colorPalette = 5;
     until([&] { return !hidden(control) && !strcmp(lv_label_get_text(control), "CFG FAILED"); });
     assert(uiTemperature.state == TemperatureState::Valid);
+    assert(shows(sharing, "SCREEN+TEMP"));
+    for (auto *other : {control, alarm, peak, crosshairs_label_max})
+        checkSeparate(sharing, other);
     globalSettings.colorPalette = 3;
     until([&] { return hidden(control); });
     checkMenuGraph(graphTimer);
@@ -452,7 +495,7 @@ int main(int argc, char **argv)
     const auto galleryBefore = videoPlayer.stats().skipped;
     until([&] { return videoPlayer.stats().skipped >= galleryBefore + 3; });
     assert(hidden(preview) && hidden(status) && !camera_media_busy());
-    assert(hidden(alarm) && hidden(peak) && graphTimer->paused);
+    assert(hidden(alarm) && hidden(peak) && hidden(sharing) && graphTimer->paused);
     const auto before = videoPlayer.stats();
     for (int i = 0; i < 4; ++i)
     {
@@ -470,12 +513,14 @@ int main(int argc, char **argv)
     globalSettings.recordTemperature = 1;
     camera_record_toggle_dump_stream();
     until([&] { return !hidden(dot); });
+    assert(shows(sharing, "SCREEN+TEMP"));
+    checkSeparate(sharing, dot);
     globalSettings.recordTemperature = 0; // Applies only to the next recording.
     current_mode = MODE_DEVICE_TOOLS;
     device::open();
     const auto hiddenFrames = videoPlayer.stats().skipped;
     until([&] { return videoPlayer.stats().skipped >= hiddenFrames + 15; });
-    assert(uiTemperature.state != TemperatureState::Valid && !hidden(dot) && graphTimer->paused);
+    assert(uiTemperature.state != TemperatureState::Valid && !hidden(dot) && hidden(sharing) && graphTimer->paused);
     widget_graph_updateSettings(); // A profile restore cannot restart a covered chart.
     assert(graphTimer->paused);
     device::input(0, false, false, true);
@@ -484,6 +529,7 @@ int main(int argc, char **argv)
     const auto beforeSleep = videoPlayer.stats();
     until([&] { return videoPlayer.stats().skipped >= beforeSleep.skipped + 12; });
     assert(hidden(preview) && !hidden(dot) && videoPlayer.stats().converted == beforeSleep.converted);
+    assert(hidden(sharing));
     assert(graphTimer->paused);
     blanked = false;
     until([&] { return !hidden(preview); });
@@ -492,6 +538,7 @@ int main(int argc, char **argv)
 
     // Hold the socket open. The measurement endpoint still replies immediately.
     until([&] { return labelIs("VIDEO HOLD"); });
+    checkSeparate(sharing, status);
     assert(hidden(preview) && hidden(crosshairs_max_obj) && hidden(alarm) && hidden(peak));
     assert(uiTemperature.state != TemperatureState::Valid);
     camera_record_toggle_dump_stream();
@@ -509,6 +556,10 @@ int main(int argc, char **argv)
     camera_take_photo_from_stream();
     until([] { return !camera_media_busy(); });
     assert(filenames == 2);
+    camera_usb_status({});
+    camera_ui_update();
+    assert(hidden(sharing));
+    puts("PASS USB switch blocks media, active sharing keeps photo/recording and privacy status");
 
     // Simulate a blocked UI that misses the entire gap. The HTTP client
     // keeps sampling in the meantime. Its results need a new epoch.

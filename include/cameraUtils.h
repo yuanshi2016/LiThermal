@@ -87,6 +87,8 @@ public:
     bool setDigitalNoiceReduce(int mode, int frameLevel, int interFrameLevel);
     bool setDigitalDetailEnhancement(bool en, int level);
     bool readJpegWithExtra(const CaptureTarget &base, StorageError *error = nullptr, PhotoBurst *burst = nullptr);
+    // On-demand USB thermometry, with its own cancellation and no file I/O.
+    bool readPlane(std::string &bytes, const std::atomic<bool> &enabled);
     bool setCenterMeasure(bool en);
     bool calibrateManually();
     bool set4117Cursor(bool min, bool max);

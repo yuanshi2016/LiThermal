@@ -17,6 +17,8 @@ import zlib
 
 ORIGINAL = "4a81c474894f8963db5de098f91c7182ec06eb2ecb30e5e3b9066f52aefc4b99"
 IMAGE_BYTES = 27075584
+UVC_SHA256 = "9de5b30d3e270f6671c95c7f05e78570f839019e2a0080b2f644179d498db0a9"
+UVC_PATH = "lib/modules/5.4.61/usb_f_uvc.ko"
 SCRIPTS = Path(__file__).resolve().parent / "tina"
 
 
@@ -71,7 +73,7 @@ def index(raw):
     return entries
 
 
-def kernel_config(raw, entries):
+def kernel_and_config(raw, entries):
     def item(name):
         _, start, n = next(e for e in entries if e[0] == name)
         return raw[start:start+n]
@@ -83,6 +85,11 @@ def kernel_config(raw, entries):
     conf = zlib.decompress(kernel[kernel.index(b"IKCFG_ST")+8:], 31)
     with tarfile.open(fileobj=io.BytesIO(item("tinaconf.fex")), mode="r:gz") as tar:
         require(conf == tar.extractfile("tinaconf/kernel_config.fex").read(), "kernel configurations disagree")
+    return kernel, conf
+
+
+def kernel_config(raw, entries):
+    _, conf = kernel_and_config(raw, entries)
     need = ("ARCH_SUN8IW20", "SMP", "SUNXI_GPADC", "USB_STORAGE", "SQUASHFS_XZ", "USB_NET_CDC_NCM")
     lines = set(conf.decode("ascii").splitlines())
     require(all("CONFIG_" + k + "=y" in lines for k in need), "unsupported kernel features")
@@ -140,7 +147,14 @@ def inventory(root):
     return result
 
 
-def overlay(tree):
+def uvc_startup(script):
+    anchor = b"        /sbin/insmod /lib/modules/5.4.61/gt9xxnew_ts.ko\n"
+    require(script.count(anchor) == 1, "unknown module startup policy")
+    return script.replace(anchor, anchor + b"        /sbin/insmod /" + UVC_PATH.encode() +
+                          b" || echo 'LiThermal USB camera unavailable' >&2\n")
+
+
+def overlay(tree, module=None):
     init = tree / "etc/init.d"
     modules = init / "rc.modules"
     original = modules.read_bytes()
@@ -148,10 +162,20 @@ def overlay(tree):
     require((tree / "lib/modules/5.4.61/gt9xxnew_ts.ko").is_file(), "missing input module")
     require(b"/mnt/UDISK/thermalcamera.sh" in (init / "rc.final").read_bytes(), "unsupported launcher")
     modules.rename(init / "rc.modules.stock")
-    modules.write_bytes((SCRIPTS / "rc.modules").read_bytes())
+    changed = {"etc/init.d/rc.modules", "etc/init.d/rc.modules.stock"}
+    script = (SCRIPTS / "rc.modules").read_bytes()
+    if module is not None:
+        require(sha(module) == UVC_SHA256, "unverified UVC module")
+        path = tree / UVC_PATH
+        with path.open("xb") as out:
+            out.write(module)
+        path.chmod(0o644)
+        changed.add(UVC_PATH)
+        script = uvc_startup(script)
+    modules.write_bytes(script)
     modules.chmod(0o755)
     run("sh", "-n", modules)
-    return {"etc/init.d/rc.modules", "etc/init.d/rc.modules.stock"}
+    return changed
 
 
 def replace_root(raw, entries, packed):
@@ -167,7 +191,7 @@ def replace_root(raw, entries, packed):
     return bytes(out)
 
 
-def rebuild(raw, entries):
+def rebuild(raw, entries, module=None):
     _, start, n = entries[34]
     with tempfile.TemporaryDirectory(prefix="lithermal-image-") as folder:
         tmp = Path(folder)
@@ -175,7 +199,7 @@ def rebuild(raw, entries):
         fex.write_bytes(raw[start:start+n])
         extract(fex, tree)
         before = inventory(tree)
-        changed = overlay(tree)
+        changed = overlay(tree, module)
         expected = inventory(tree)
         delta = {p for p in set(before) | set(expected) if before.get(p) != expected.get(p)}
         require(delta == changed, "unexpected tree changes")
@@ -223,14 +247,22 @@ def main():
     cmd.add_argument("--output", type=Path, help="write a new local image, never overwrite")
     cmd.add_argument("--check", type=Path, help="rebuild from source and byte-compare an existing image")
     cmd.add_argument("--runtime", type=Path, help="extract runtime libraries into a new directory")
+    parser.add_argument("--uvc-module", type=Path, help="include only the verified P8 driver in --output/--check")
     opt = parser.parse_args()
+    if opt.uvc_module and not (opt.output or opt.check):
+        parser.error("--uvc-module requires --output or --check")
     raw = read_source(opt.source)
     entries = index(raw)
     summary = dict(source_sha256=sha(raw), entries=len(entries), **kernel_config(raw, entries))
     if opt.runtime:
         extract_runtime(raw, entries, opt.runtime)
     if opt.output or opt.check:
-        image, details = rebuild(raw, entries)
+        module = None
+        if opt.uvc_module:
+            require(opt.uvc_module.is_file() and opt.uvc_module.stat().st_size <= 128*1024, "invalid module")
+            module = opt.uvc_module.read_bytes()
+            summary["uvc_module_sha256"] = sha(module)
+        image, details = rebuild(raw, entries, module)
         if opt.output:
             write_new(opt.output, image)
         else:

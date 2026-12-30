@@ -435,6 +435,7 @@ void VideoCodec::closeInput()
     av_packet_free(&packet);
     av_packet_free(&previous);
     preview.reset();
+    plain.reset();
     streamIndex = -1;
 }
 

@@ -33,6 +33,8 @@ ttyS3=1
 event0=1
 event2=1
 usb0=1
+uvc=1
+usb_files=1
 bpp=32
 mode=U:320x240p-60
 libuapi.so=1
@@ -160,6 +162,16 @@ class BoardCheckTest(unittest.TestCase):
             with self.subTest(key=key):
                 actual, result, _ = self.invoke(reply=NORMAL.replace(before, after))
                 self.assertEqual((actual, result["checks"][key]["status"]), (code, status))
+
+    def test_camera_is_optional_and_does_not_report_identifiers(self):
+        for value, status in (("0", "missing"), ("1", "ok"), ("SECRET_SENTINEL", "unknown")):
+            reply = NORMAL.replace("uvc=1", f"uvc={value}")
+            code, result, _ = self.invoke(reply=reply)
+            self.assertEqual(code, 0)
+            self.assertEqual(result["checks"]["uvc"]["status"], status)
+            self.assertFalse(result["checks"]["uvc"]["required"])
+            self.assertEqual(result["checks"]["usb_files"]["status"], "ok")
+            self.assertNotIn("SECRET_SENTINEL", str(result))
 
     def test_optional_probes_may_be_unavailable(self):
         reply = NORMAL.replace("running=1", "running=0").replace("bpp=32\n", "")

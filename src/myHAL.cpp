@@ -1,5 +1,7 @@
 #include "myHAL.h"
 #include "deviceTools.h"
+#include "usbCamera.h"
+#include "usbFeed.h"
 #include "powerPolicy.h"
 #include "lv_drivers/display/sunxifb.h"
 #include <unistd.h>
@@ -129,9 +131,11 @@ static void encoder_read(lv_indev_drv_t *, lv_indev_data_t *data)
     const int move = encoder_new_move.exchange(0);
     const unsigned keys = keyState.load();
     const bool down = keys & heldBit(3);
-    // The encoder driver can run before pollControls. Suppress the whole
-    // gesture here too, including a release over a focused Delete button.
-    if (powerState.screen != ScreenMode::Normal || swallowing || (keys & inputCancelled))
+    // The encoder driver can run before pollControls. A USB failure can
+    // trigger automatic recovery even with a focused Delete button.
+    const bool switching = (move || down || encoderSampleDown) &&
+                           usb::camera.status().state == device::UsbState::Switching;
+    if (powerState.screen != ScreenMode::Normal || swallowing || (keys & inputCancelled) || switching)
     {
         wakePending |= move || down || (keys & eventBit(3));
         if (down || encoderSampleDown)
@@ -226,9 +230,11 @@ static bool updatePower(unsigned keys, uint64_t now)
     return skip || powerState.shutdown;
 }
 
-static bool loadingProfile()
+static bool loadingProfile(bool &profileBusy)
 {
-    switch (profile_poll())
+    const auto state = profile_poll();
+    profileBusy = state == ProfileState::Saving || state == ProfileState::Loading;
+    switch (state)
     {
     case ProfileState::Loading:
         return true;
@@ -247,6 +253,17 @@ static bool loadingProfile()
     return false;
 }
 
+static usb::Screen sharedScreen;
+
+static void flushDisplay(lv_disp_drv_t *driver, const lv_area_t *area, lv_color_t *pixels)
+{
+    static_assert(sizeof(lv_color_t) == 4, "USB screen sharing requires BGRA");
+    if (usb::Feed::source(usb::feed.current()) == device::UsbMode::Screen)
+        sharedScreen.flush(area->x1, area->y1, lv_area_get_width(area), lv_area_get_height(area),
+                           reinterpret_cast<const uint8_t *>(pixels), lv_disp_flush_is_last(driver), monotonicMs());
+    sunxifb_flush(driver, area, pixels);
+}
+
 static void pollControls(lv_timer_t *)
 {
     if (global_poweroff_request || exitRequested)
@@ -259,9 +276,26 @@ static void pollControls(lv_timer_t *)
         HAL::key_press_event[i] = keys & eventBit(i);
     const bool skip = updatePower(keys, now);
     refresh_poweroff_key(now);
-    const bool restoring = loadingProfile();
+    bool profileBusy = false;
+    const bool restoring = loadingProfile(profileBusy);
+    auto usbStatus = usb::camera.status();
+    camera_usb_status(usbStatus);
     camera_ui_update();
-    if (skip || restoring || HAL::key_pressed[0] || HAL::key_press_event[0])
+    if (current_mode == MODE_DEVICE_TOOLS && (profileBusy || camera_usb_busy()) &&
+        usbStatus.state != device::UsbState::Unsupported &&
+        usbStatus.state != device::UsbState::Switching)
+        usbStatus.state = device::UsbState::Busy;
+    device::updateUsb(usbStatus);
+    if (sharedScreen.update(usb::feed.current(), HAL::screenBlank(), now))
+    {
+        lv_obj_invalidate(lv_scr_act());
+        lv_obj_invalidate(lv_layer_top());
+        lv_obj_invalidate(lv_layer_sys());
+    }
+    // Consume the whole input sample during a USB transition. In particular,
+    // F3 cannot close the tools and become a recording key on the next tick.
+    if (skip || restoring || usbStatus.state == device::UsbState::Switching ||
+        HAL::key_pressed[0] || HAL::key_press_event[0])
     {
         last_encoder_direction = 0;
         battery_card_check();
@@ -275,6 +309,24 @@ static void pollControls(lv_timer_t *)
             cameraWorker.requestSettingsSave(globalSettings);
         else if (action == device::Action::ResetPeak)
             camera_reset_peak();
+        else if (action == device::Action::UsbSwitch)
+        {
+            const auto request = device::usbRequest();
+            if (request.mode == device::UsbMode::Screen &&
+                (lv_disp_get_hor_res(nullptr) != 320 || lv_disp_get_ver_res(nullptr) != 240))
+            {
+                usbStatus.state = device::UsbState::Failed;
+                device::updateUsb(usbStatus);
+                camera_notice("USB SCREEN NEEDS 320x240");
+            }
+            else
+            {
+                usb::camera.request(request);
+                const auto result = usb::camera.status();
+                camera_usb_status(result);
+                device::updateUsb(result);
+            }
+        }
         else if (action == device::Action::Export)
             camera_export_diagnostics();
         else if (action == device::Action::Backup || action == device::Action::Restore)
@@ -357,7 +409,7 @@ bool HAL::init()
         printf("malloc draw buffer fail\n");
         return false;
     }
-    disp_drv.flush_cb = sunxifb_flush;
+    disp_drv.flush_cb = flushDisplay;
     disp_drv.hor_res = width;
     disp_drv.ver_res = height;
     disp_drv.rotated = rotated;

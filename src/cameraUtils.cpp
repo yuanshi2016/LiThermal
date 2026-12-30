@@ -446,6 +446,19 @@ bool CameraUtils::readJpegWithExtra(const CaptureTarget &base, StorageError *err
     return true;
 }
 
+bool CameraUtils::readPlane(std::string &bytes, const std::atomic<bool> &enabled)
+{
+    bytes.clear();
+    std::string parts[3];
+    if (!enabled || !getPhoto(parts, 400, &enabled) || parts[2].size() != thermal::RawBytes)
+        return false;
+    std::unique_ptr<thermal::Map> map(new thermal::Map);
+    if (!thermal::decode(parts[2].data(), parts[2].size(), *map) || !enabled)
+        return false;
+    bytes.swap(parts[2]);
+    return true;
+}
+
 bool CameraUtils::setCenterMeasure(bool en)
 {
     if (!cli)

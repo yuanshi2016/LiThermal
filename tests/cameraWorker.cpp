@@ -66,6 +66,18 @@ static void stall(Operation op)
     waiting = Operation::None;
 }
 
+static std::atomic<bool> holdPlane{false}, readingPlane{false};
+bool CameraUtils::readPlane(std::string &bytes, const std::atomic<bool> &enabled)
+{
+    assert(this == owner);
+    checkRole(Role::Save);
+    readingPlane = true;
+    waitFor([&] { return !holdPlane || !enabled; });
+    bytes = "plane";
+    readingPlane = false;
+    return true; // A late success after cancellation must still be ignored.
+}
+
 CameraUtils cameraUtils;
 void CameraUtils::initHTTPClient()
 {
@@ -194,7 +206,9 @@ int main()
         assert(sample.session == id);
         return sample;
     };
+    assert(!worker.requestPlane());
     worker.start();
+    assert(!worker.requestPlane());
     auto idle = poll();
     assert(events.control == CameraControlState::Pending);
     assert(idle.state == TemperatureState::Idle && idle.status(monotonicMs(), id) == idle.state);
@@ -415,6 +429,26 @@ int main()
     fresh();
     puts("PASS sampling totals exclude cancelled reads and separate frozen, failed and timed-out requests");
 
+    std::string plane = "old exposure";
+    uint64_t received = 0;
+    assert(worker.requestPlane() && !worker.requestPlane());
+    waitFor([&] { return worker.takePlane(plane, received); });
+    assert(plane == "plane" && received);
+    holdPlane = true;
+    assert(worker.requestPlane());
+    waitFor([] { return readingPlane.load(); });
+    assert(!worker.takePlane(plane, received));
+    worker.cancelPlane();
+    assert(worker.takePlane(plane, received) && plane.empty() && !received);
+    waitFor([&] { return worker.requestPlane(); });
+    waitFor([] { return readingPlane.load(); });
+    ++id;
+    poll();
+    assert(worker.takePlane(plane, received) && plane.empty() && !received);
+    waitFor([&] { return worker.requestPlane(); });
+    waitFor([] { return readingPlane.load(); });
+    puts("PASS USB RAW reads are single-flight, cancelled on host or camera replacement");
+
     for (auto op : {Operation::Raw, Operation::Jpeg, Operation::Settings})
     {
         blocked = op;
@@ -423,7 +457,8 @@ int main()
         else
         {
             assert(worker.capture("screen", std::vector<uint8_t>(op == Operation::Raw ? 0 : PreviewBytes)));
-            assert(worker.capturePending() && !worker.capture("duplicate", {}));
+            assert(worker.capturePending() && !worker.capture("duplicate", {}) && !worker.requestPlane());
+            assert(worker.takePlane(plane, received) && plane.empty() && !received);
         }
         waitFor([&] { return waiting == op; });
         stillFresh();

@@ -15,7 +15,7 @@ namespace
 {
 constexpr uint32_t Background = 0x0b141f, Card = 0x142331, Selected = 0x184139;
 constexpr uint32_t Mint = 0x6de6c7, Text = 0xeff5f8, Muted = 0xacbfce, Amber = 0xffc883;
-constexpr unsigned Rows = 6;
+constexpr unsigned Rows = 7;
 enum Field
 {
     Home, View, Module, Alerts, Timeline,
@@ -24,7 +24,7 @@ enum Field
     Noise, Spatial, Temporal, Detail, Strength,
     Hot, Upper, Cold, Lower, Peak, Reset,
     Power, Service, Dim, Blank, Warn, Shutdown,
-    Metrics, Collect, Export, Backup, Restore, Version
+    Metrics, Collect, Export, Backup, Restore, Version, Usb
 };
 struct Item
 {
@@ -38,7 +38,8 @@ const Item home[] = {
     {Alerts, "测温提醒", "设置上下限，查看本次连接的峰值"},
     {Timeline, "录像温度记录", "下次录像开始时生效，另存 CSV"},
     {Power, "节能与电池", "闲置调暗、息屏和低压提醒"},
-    {Service, "诊断与备份", "查看性能，导出日志或管理设置"}
+    {Service, "诊断与备份", "查看性能，导出日志或管理设置"},
+    {Usb, "Type-C 摄像头", "先停传输再切换，重启恢复 MTP"}
 };
 const Item view[] = {
     {Light, "画面亮度", "旋转预览效果，默认 50"},
@@ -85,6 +86,22 @@ const Item service[] = {
     {Restore, "恢复设置", "恢复手动备份，低压关机将关闭"},
     {Version, "应用版本", "显示当前应用的提交编号"}
 };
+// The first four rows follow UsbMode. A selection stays local to this page
+// until the final row has been confirmed in a separate input event.
+constexpr unsigned SerialRow = 4, ApplyRow = 5;
+const Item usb[] = {
+    {Usb, "MTP + 调试", "文件传输与调试，重启后默认启用"},
+    {Usb, "模组画面", "模组原视频，不含本机界面"},
+    {Usb, "增强画面", "应用本机滤镜，不含本机界面"},
+    {Usb, "屏幕画面", "共享整个屏幕，含界面，请注意隐私"},
+    {Usb, "温度串口", "CDC ACM 仅发送未插值温度数据"},
+    {Usb, "确认切换", "先停止文件传输，切换将断开 MTP"}
+};
+const char *const usbConfirmNames[] = {
+    "即将断开", "切换到", "主机可见", "温度串口", "重启后", "确认操作"
+};
+UsbStatus usbStatus{};
+UsbRequest requestedUsb{};
 const Item metrics[] = {
     {Metrics, "解码 / 交付", ""}, {Metrics, "解码 / 转换", ""},
     {Metrics, "交付均值 / 峰值", ""}, {Metrics, "采样均值 / 超时", ""},
@@ -117,6 +134,7 @@ struct Panel
     unsigned cursor = 0;
     bool editing = false, confirming = false, systemPage = false;
     int draft = 0;
+    UsbRequest usbDraft{};
 };
 Panel panel{};
 
@@ -142,6 +160,7 @@ Page page()
     case Alerts: return pageOf("测温提醒", alerts);
     case Power: return pageOf("节能与电池", power);
     case Service: return pageOf("诊断与备份", service);
+    case Usb: return pageOf(panel.confirming ? "确认 USB 切换" : "Type-C 摄像头", usb);
     case Metrics: return panel.systemPage ? pageOf("运行统计", systemMetrics) : pageOf("运行统计", metrics);
     default: return pageOf("高级设置", home);
     }
@@ -230,8 +249,202 @@ int powerStep(Field field, int old, bool up)
     return old <= minimum ? 0 : std::max(old - 50, minimum);
 }
 
+bool validUsbStatus()
+{
+    if (unsigned(usbStatus.mode) >= SerialRow || unsigned(usbStatus.state) > unsigned(UsbState::Busy))
+        return false;
+    const bool mtp = usbStatus.mode == UsbMode::Mtp;
+    if (mtp && usbStatus.temperature)
+        return false;
+    switch (usbStatus.state)
+    {
+    case UsbState::Mtp: return mtp;
+    case UsbState::Waiting:
+    case UsbState::Connected:
+    case UsbState::Streaming: return !mtp;
+    default: return true;
+    }
+}
+
+const char *usbStatusText(char (&text)[32])
+{
+    if (!validUsbStatus())
+        return "状态异常";
+    switch (usbStatus.state)
+    {
+    case UsbState::Mtp: return "MTP + 调试";
+    case UsbState::Switching: return "切换中";
+    case UsbState::Waiting: return "等待主机";
+    case UsbState::Connected: return "主机已连接";
+    case UsbState::Streaming:
+        if (usbStatus.blank)
+            return "等待画面";
+        if (usbStatus.fps10 < 0)
+            return "输出 -- fps";
+        if (usbStatus.fps10 > 9999)
+            return "输出 999+ fps";
+        snprintf(text, sizeof(text), "输出 %d.%d fps", usbStatus.fps10 / 10, usbStatus.fps10 % 10);
+        return text;
+    case UsbState::Unsupported: return "暂不支持";
+    case UsbState::Failed: return "切换失败";
+    case UsbState::RestoreFailed: return "恢复失败";
+    case UsbState::Busy: return "设备忙";
+    }
+    return "状态异常";
+}
+
+UsbRequest currentUsb()
+{
+    if (!validUsbStatus() || usbStatus.state == UsbState::RestoreFailed)
+        return {};
+    return {usbStatus.mode, usbStatus.temperature};
+}
+
+bool usbLocked()
+{
+    return !validUsbStatus() || usbStatus.state == UsbState::Switching || usbStatus.state == UsbState::Busy ||
+           (usbStatus.state == UsbState::Unsupported && usbStatus.mode == UsbMode::Mtp);
+}
+
+UsbRequest usbTarget()
+{
+    // An active camera with no edits has a quick route back to MTP.
+    const auto &draft = panel.usbDraft;
+    if (usbStatus.state == UsbState::RestoreFailed || usbStatus.state == UsbState::Unsupported ||
+        (draft.mode == usbStatus.mode && draft.temperature == usbStatus.temperature))
+        return {};
+    return draft;
+}
+
+bool canSwitchUsb()
+{
+    return !usbLocked() && (usbTarget().mode != UsbMode::Mtp || usbStatus.mode != UsbMode::Mtp ||
+                            usbStatus.state == UsbState::RestoreFailed);
+}
+
+const char *usbSource(UsbRequest source)
+{
+    static const char *const withSerial[] = {"", "模组 + 温度", "增强 + 温度", "屏幕 + 温度"};
+    return source.temperature ? withSerial[unsigned(source.mode)] : usb[unsigned(source.mode)].title;
+}
+
+const char *usbReview(unsigned row)
+{
+    const auto target = usbTarget();
+    const bool restore = target.mode == UsbMode::Mtp;
+    switch (row)
+    {
+    case 0:
+        if (usbStatus.state == UsbState::RestoreFailed)
+            return "异常 USB 连接";
+        if (usbStatus.mode == UsbMode::Mtp)
+            return "MTP + 调试";
+        return usbStatus.temperature ? "摄像头和串口" : "摄像头";
+    case 1: return usb[unsigned(target.mode)].title;
+    case 2:
+        if (restore)
+            return "UDISK 文件";
+        return target.mode == UsbMode::Screen ? "含菜单与相册，注意隐私" : "视频，不含界面";
+    case 3: return target.temperature ? "发送未插值温度" : "关闭";
+    case 4: return "MTP + 调试";
+    default: return restore ? "恢复 MTP" : "启用摄像头";
+    }
+}
+
+const char *usbValue(unsigned row)
+{
+    if (panel.confirming)
+        return usbReview(row);
+    if (!validUsbStatus())
+        return "--";
+    if (usbStatus.state == UsbState::RestoreFailed)
+        return row == ApplyRow ? "重试恢复 MTP" : "--";
+    if (row < SerialRow)
+    {
+        if (row == unsigned(usbStatus.mode))
+            return "当前";
+        if (usbStatus.state == UsbState::Unsupported && row)
+            return "不可用";
+        if (row == unsigned(panel.usbDraft.mode))
+            return "已选择";
+        static const char *const descriptions[] = {"文件传输", "原视频", "本机滤镜", "含界面"};
+        return descriptions[row];
+    }
+    if (row == SerialRow)
+    {
+        if (panel.usbDraft.temperature != usbStatus.temperature)
+            return panel.usbDraft.temperature ? "待开启" : "待关闭";
+        return usbStatus.temperature ? "开启" : "关闭";
+    }
+    if (!canSwitchUsb())
+        return usbLocked() ? "暂不可用" : "未选择画面";
+    const auto target = usbTarget();
+    return target.mode == UsbMode::Mtp ? "返回 MTP" : usbSource(target);
+}
+
+const char *usbTip()
+{
+    if (!validUsbStatus())
+        return "状态异常，已禁止切换";
+    if (usbStatus.state == UsbState::Switching)
+        return "切换中，请勿拔线或传输文件";
+    if (usbStatus.state == UsbState::Busy)
+        return "设备忙，请先停止录制和传输";
+    if (usbStatus.state == UsbState::RestoreFailed)
+        return panel.confirming ? "请先停止所有 USB 传输，再重试" : "先停传输，在确认切换处重试恢复";
+    if (usbStatus.state == UsbState::Unsupported && usbStatus.mode == UsbMode::Mtp)
+        return "当前系统不支持 USB 摄像头";
+    if (panel.cursor == 0 && usbStatus.mode == UsbMode::Screen)
+        return "屏幕共享已启用，请注意隐私";
+    if (panel.cursor == SerialRow && panel.usbDraft.mode == UsbMode::Mtp)
+        return "串口仅用于摄像头，请先选择画面";
+    if (panel.cursor == ApplyRow)
+    {
+        if (!canSwitchUsb())
+            return "请选择画面，再到此确认切换";
+        if (usbStatus.mode != UsbMode::Mtp)
+            return usbStatus.temperature ? "先停取流与串口，切换将断开摄像头" :
+                                           "先停止主机取流，切换将断开摄像头";
+    }
+    return usb[panel.cursor].tip;
+}
+
+Action usbInput(bool press)
+{
+    if (panel.confirming)
+    {
+        panel.confirming = false;
+        if (press && canSwitchUsb())
+        {
+            requestedUsb = usbTarget();
+            usbStatus.state = UsbState::Switching;
+            return Action::UsbSwitch;
+        }
+    }
+    else if (press && !usbLocked())
+    {
+        if (panel.cursor == ApplyRow)
+            panel.confirming = canSwitchUsb();
+        else if (usbStatus.state != UsbState::RestoreFailed && usbStatus.state != UsbState::Unsupported)
+        {
+            if (panel.cursor < SerialRow)
+            {
+                panel.usbDraft.mode = UsbMode(panel.cursor);
+                if (panel.usbDraft.mode == UsbMode::Mtp)
+                    panel.usbDraft.temperature = false;
+            }
+            else if (panel.usbDraft.mode != UsbMode::Mtp)
+                panel.usbDraft.temperature = !panel.usbDraft.temperature;
+        }
+    }
+    return Action::None;
+}
+
 const char *describe(Field f, bool draft, char (&value)[32])
 {
+    if (f == Usb)
+        return validUsbStatus() && usbStatus.state >= UsbState::Waiting && usbStatus.state <= UsbState::Streaming ?
+               usbSource(currentUsb()) : usbStatusText(value);
     if (f == Version)
         return LITHERMAL_REVISION;
     if (f == Backup || f == Restore || f == Export)
@@ -325,8 +538,15 @@ void render()
     }
     lv_label_set_text(panel.title, menu.heading);
     const bool stats = panel.page == Metrics;
+    const bool usbPage = panel.page == Usb;
+    const bool usbWarning = usbPage && (panel.confirming || usbLocked() || usbStatus.mode == UsbMode::Screen ||
+        usbStatus.state >= UsbState::Unsupported || panel.cursor == unsigned(UsbMode::Screen));
     snprintf(text, sizeof(text), "%02u / %02u", panel.cursor + 1, menu.count);
-    lv_label_set_text(panel.position, stats ? (panel.systemPage ? "LIVE  2 / 2" : "LIVE  1 / 2") : text);
+    char status[32];
+    lv_obj_set_style_text_color(panel.position, lv_color_hex(usbWarning ? Amber : Mint), 0);
+    lv_obj_set_style_text_color(panel.tip, lv_color_hex(usbWarning ? Amber : Muted), 0);
+    lv_label_set_text(panel.position, usbPage ? usbStatusText(status) :
+                      stats ? (panel.systemPage ? "LIVE  2 / 2" : "LIVE  1 / 2") : text);
     const int pitch = std::min(37, 156 / int(menu.count));
     for (unsigned i = 0; i < Rows; ++i)
     {
@@ -342,7 +562,12 @@ void render()
         lv_obj_set_style_bg_color(row.box, lv_color_hex(editing ? 0x4c3721 : active ? Selected : Card), 0);
         lv_obj_set_style_text_color(row.name, lv_color_hex(active ? Text : Muted), 0);
         lv_obj_set_style_text_color(row.value, lv_color_hex(editing ? Amber : active ? Mint : Text), 0);
-        lv_label_set_text(row.name, item.title);
+        lv_label_set_text(row.name, usbPage && panel.confirming ? usbConfirmNames[i] : item.title);
+        if (usbPage)
+        {
+            lv_label_set_text(row.value, usbValue(i));
+            continue;
+        }
         if (stats)
         {
             const auto &counters = panel.systemPage ? readings.system : readings.video;
@@ -357,6 +582,22 @@ void render()
             description = text;
         }
         lv_label_set_text(row.value, description);
+    }
+    if (usbPage)
+    {
+        const bool unavailable = usbLocked() ||
+            (panel.cursor != ApplyRow && (usbStatus.state == UsbState::RestoreFailed ||
+                                          usbStatus.state == UsbState::Unsupported)) ||
+            (panel.cursor == SerialRow && panel.usbDraft.mode == UsbMode::Mtp) ||
+            (panel.cursor == ApplyRow && !canSwitchUsb());
+        lv_label_set_text(panel.tip, usbTip());
+        lv_label_set_text(panel.keys, usbStatus.state == UsbState::Switching ? "请等待" :
+                          panel.confirming ? "再次按下确认    F2 取消    F3 退出" :
+                          unavailable ? "F2 返回      F3 退出" :
+                          panel.cursor == ApplyRow ? "按下核对     F2 返回     F3 退出" :
+                          panel.cursor == SerialRow ? "按下切换     F2 返回     F3 退出" :
+                          "按下选择     F2 返回     F3 退出");
+        return;
     }
     if (panel.confirming)
     {
@@ -385,6 +626,48 @@ Action close()
     return Action::Close;
 }
 } // namespace
+
+UsbRequest usbRequest()
+{
+    return requestedUsb;
+}
+
+void updateUsb(const UsbStatus &status)
+{
+    const bool sameSource = status.mode == usbStatus.mode && status.temperature == usbStatus.temperature;
+    const bool changed = !sameSource || status.state != usbStatus.state;
+    if (!changed)
+    {
+        if (status.state == UsbState::Streaming &&
+            (status.blank != usbStatus.blank || (!status.blank && status.fps10 != usbStatus.fps10)))
+        {
+            usbStatus.blank = status.blank;
+            usbStatus.fps10 = status.fps10;
+            if (panel.root && panel.page == Usb)
+            {
+                char text[32];
+                lv_label_set_text(panel.position, usbStatusText(text));
+            }
+        }
+        return;
+    }
+    const auto live = [](UsbState state) {
+        return state == UsbState::Waiting || state == UsbState::Connected || state == UsbState::Streaming;
+    };
+    const bool sameCamera = sameSource && live(status.state) && live(usbStatus.state);
+    usbStatus = status;
+    if (!panel.root || (panel.page != Usb && panel.page != Home))
+        return;
+    if (panel.page == Usb)
+    {
+        // A changed host or operating mode invalidates the reviewed action.
+        // Frame rate reports alone must not cancel it.
+        panel.confirming = false;
+        if (!sameCamera)
+            panel.usbDraft = currentUsb();
+    }
+    render();
+}
 
 void open()
 {
@@ -416,6 +699,8 @@ Action input(int steps, bool enter, bool back, bool exit)
 {
     if (!panel.root)
         return Action::Close;
+    if (usbStatus.state == UsbState::Switching)
+        return Action::None;
     if (!steps && !enter && !back && !exit)
         return Action::None;
     const auto menu = page();
@@ -448,6 +733,8 @@ Action input(int steps, bool enter, bool back, bool exit)
         return close();
     else if (panel.page == Metrics)
         panel.systemPage = !panel.systemPage;
+    else if (panel.page == Usb && (panel.confirming || enter))
+        action = usbInput(enter && !steps);
     else if (panel.confirming)
     {
         panel.editing = panel.confirming = false;
@@ -504,6 +791,8 @@ Action input(int steps, bool enter, bool back, bool exit)
                     readings = {};
                 collect = 1;
             }
+            if (field == Usb)
+                panel.usbDraft = currentUsb();
             panel.page = field;
             panel.cursor = 0;
         }

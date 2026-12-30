@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <chrono>
 #include <new>
-#define TJE_IMPLEMENTATION
 #include "utils/tiny_jpeg.h"
 
 CameraWorker cameraWorker;
@@ -59,6 +58,7 @@ bool CameraWorker::stop()
     {
         std::lock_guard<std::mutex> lock(mutex);
         running = false;
+        dropPlane();
         sampleActive = false;
         controlActive = false;
         burstActive = false;
@@ -86,6 +86,7 @@ void CameraWorker::requestCalibration()
         pending.calibrationFailed = true;
         return;
     }
+    dropPlane();
     calibrate = true;
     burstActive = false;
     controlWake.notify_one();
@@ -112,6 +113,7 @@ bool CameraWorker::capture(const CaptureTarget &base, std::vector<uint8_t> pixel
     std::lock_guard<std::mutex> lock(mutex);
     if (!running || !session || captureSession || base.empty())
         return false;
+    dropPlane();
     basename = base;
     rawActive = pixels.empty();
     captureEnhanced = enhanced && pixels.empty();
@@ -119,6 +121,40 @@ bool CameraWorker::capture(const CaptureTarget &base, std::vector<uint8_t> pixel
     snapshot = std::move(pixels);
     captureSession = session;
     saveWake.notify_one();
+    return true;
+}
+
+void CameraWorker::dropPlane()
+{
+    planeActive = false;
+    planeTime = 0;
+    plane.clear();
+}
+
+void CameraWorker::cancelPlane()
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    dropPlane();
+}
+
+bool CameraWorker::requestPlane()
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!running || !session || captureSession || calibrating || calibrate || planeActive || planeReading)
+        return false;
+    planeActive = true;
+    saveWake.notify_one();
+    return true;
+}
+
+bool CameraWorker::takePlane(std::string &bytes, uint64_t &received)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    if (planeActive && !planeTime)
+        return false;
+    bytes.swap(plane);
+    received = planeTime;
+    dropPlane();
     return true;
 }
 
@@ -167,6 +203,7 @@ TemperatureSample CameraWorker::update(uint32_t id, bool live, const settingsSto
     if (changed)
     {
         session = id;
+        dropPlane();
         controlActive = false;
         rawActive = false;
         burstActive = false;
@@ -303,7 +340,7 @@ void CameraWorker::save()
     for (;;)
     {
         std::unique_lock<std::mutex> lock(mutex);
-        saveWake.wait(lock, [&] { return !running || captureSession || saveSettings; });
+        saveWake.wait(lock, [&] { return !running || captureSession || saveSettings || (planeActive && !planeTime); });
         if (captureSession)
         {
             auto base = std::move(basename);
@@ -346,6 +383,28 @@ void CameraWorker::save()
             lock.lock();
             if (!ok)
                 pending.settingsFailed = true;
+        }
+        else if (planeActive && !planeTime)
+        {
+            // Reuse the saver HTTP client. Its dedicated cancellation
+            // token lets a local capture interrupt even a stalled read.
+            planeReading = true;
+            rawActive = true;
+            lock.unlock();
+            std::string bytes;
+            const uint64_t start = monotonicMs();
+            const bool good = attempt([&] { return camera.readPlane(bytes, planeActive); });
+            const uint64_t received = monotonicMs();
+            lock.lock();
+            planeReading = false;
+            if (!captureSession)
+                rawActive = false;
+            if (planeActive)
+            {
+                planeTime = received;
+                if (good && received - start < TemperatureFreshMs)
+                    plane.swap(bytes);
+            }
         }
         else
             return; // All work accepted before stop() has been drained.

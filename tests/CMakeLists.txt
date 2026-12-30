@@ -2,7 +2,8 @@ cmake_minimum_required(VERSION 3.12)
 project(LiThermalTests LANGUAGES C CXX)
 enable_testing()
 
-add_library(runtime STATIC ../src/runtimeStats.cpp ../src/systemTuning.cpp)
+add_library(runtime STATIC ../src/runtimeStats.cpp ../src/systemTuning.cpp
+    ../src/usbFeed.cpp ../src/tinyJpeg.cpp)
 target_include_directories(runtime PRIVATE ../include)
 target_compile_features(runtime PRIVATE cxx_std_14)
 
@@ -48,6 +49,17 @@ target_link_libraries(preview_quality_tests PRIVATE ${ffmpeg_libs})
 add_thermal_test(decode 45 decode.cpp ${codec_sources})
 target_link_libraries(decode_tests PRIVATE ${ffmpeg_libs})
 target_compile_definitions(decode_tests PRIVATE LITHERMAL_CEDAR_TEST=1 TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_thermal_test(usb_camera 45 usb_camera.cpp ../src/usbCamera.cpp ../src/usbTemperature.cpp
+    ../src/usbFrames.cpp ../src/uvcOutput.cpp)
+target_compile_definitions(usb_camera_tests PRIVATE LITHERMAL_USB_VERSION="version"
+    TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+target_link_libraries(usb_camera_tests PRIVATE ${ffmpeg_libs})
+add_thermal_test(usb_pump 15 usb_pump.c)
+add_thermal_test(usb_gadget 25 usb_gadget.cpp)
+add_thermal_test(uvc_output 25 uvc_output.cpp ../src/uvcOutput.cpp)
+add_thermal_test(usb_frames 45 usb_frames.cpp ../src/usbFrames.cpp)
+target_compile_definitions(usb_frames_tests PRIVATE TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+target_link_libraries(usb_frames_tests PRIVATE ${ffmpeg_libs})
 add_thermal_test(boot_policy 10 boot_policy.cpp ../src/bootPolicy.cpp)
 add_thermal_test(system_tuning 20 system_tuning.cpp ../src/systemTuning.cpp ../src/runtimeStats.cpp)
 target_compile_definitions(system_tuning_tests PRIVATE LITHERMAL_PROC_ROOT="proc")
@@ -119,9 +131,13 @@ endif()
 
 # These checks use an emulated ADB listing and private synthetic files only.
 if(NOT CMAKE_CROSSCOMPILING)
+    # Native exec of the same test binary. QEMU user mode has no registered
+    # ARM binfmt on a typical WSL installation.
+    add_thermal_test(usb_guard 20 usb_guard.cpp ../src/usbGuard.cpp)
+    target_compile_definitions(usb_guard_tests PRIVATE LITHERMAL_USB_LOCK="lock")
     find_package(Python3 3.7 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        foreach(tool board_check check_export check_timeline tina_image)
+        foreach(tool board_check check_export check_timeline tina_image usb_temperature)
             add_test(NAME ${tool} COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/${tool}_test.py")
             set_tests_properties(${tool} PROPERTIES TIMEOUT 15)

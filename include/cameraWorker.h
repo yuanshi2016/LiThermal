@@ -46,6 +46,11 @@ public:
     void requestSettingsSave(const settingsStorage_t &settings);
     bool capture(const CaptureTarget &base, std::vector<uint8_t> pixels, bool enhanced = false);
     bool capturePending();
+    // Single USB worker, one read at a time. A cancellation or failed
+    // exposure completes with no bytes. Capture always takes priority.
+    bool requestPlane();
+    void cancelPlane();
+    bool takePlane(std::string &bytes, uint64_t &received);
     TemperatureSample update(uint32_t session, bool live, const settingsStorage_t &settings,
                              CameraEvents &events, bool recordTemperature = false);
 
@@ -58,6 +63,11 @@ private:
     std::atomic<bool> sampleActive{false}, controlActive{false}, rawActive{false};
     std::atomic<bool> burstActive{false};
     bool captureEnhanced = false;
+    std::atomic<bool> planeActive{false};
+    bool planeReading = false;
+    std::string plane;
+    uint64_t planeTime = 0;
+    void dropPlane();
     uint32_t session = 0;
     CameraEvents pending{};
 

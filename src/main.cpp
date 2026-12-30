@@ -1,12 +1,22 @@
 #include <cerrno>
+#include <cstring>
+#include "usbCamera.h"
+#include "usbGuard.h"
 #include "runtimeStats.h"
 #include "bootPolicy.h"
 #include "diagnosticLog.h"
 #include "my_main.h"
 #include "lv_drivers/display/sunxifb.h"
 
-int main()
+int main(int argc, char **argv)
 {
+    if (argc > 1 && !std::strcmp(argv[1], "--usb-watch"))
+    {
+        if (argc != 3 || !argv[2][0] || argv[2][1])
+            return 1;
+        // No HAL, input devices, camera connection or file writes in the guard.
+        _exit(usb::Guard::watch(argv[2][0]-'0'));
+    }
     const auto start = monotonicMs();
     boot::options("/mnt/UDISK");
     startupBegin(start);
@@ -53,6 +63,9 @@ int main()
     // A worker may have handed its error to the last UI tick immediately
     // before shutdown. Keep it even if the screen has not refreshed yet.
     const bool recentError = camera_recent_save_error();
+    const bool usbRestored = usb::camera.stop();
+    if (!usbRestored)
+        std::fprintf(stderr, "USB restore failed, reboot to return to MTP\n");
     const bool gallerySaved = stopGallery();
     const bool videoSaved = videoPlayer.stop();
     const bool photoSaved = cameraWorker.stop();

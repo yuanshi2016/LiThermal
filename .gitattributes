@@ -1,5 +1,6 @@
 tools/build_wsl.sh text eol=lf
 tools/tina/* text eol=lf
+tests/usb_vm/* text eol=lf
 tools/test_arm_wsl.sh text eol=lf
 tools/generate_tools_font.sh text eol=lf
 tools/test_host.sh text eol=lf

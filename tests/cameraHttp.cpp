@@ -439,6 +439,39 @@ static void syntheticCapture()
     setPoint(0, 0, -12.5f);
     setPoint(158, 119, 10.25f);
     setPoint(159, 119, 42.25f);
+    // The USB reader reuses the same multipart parser, writes no photo
+    // and accepts exactly the real, finite 160x120 samples.
+    for (int kind = 0; kind < 4; ++kind)
+    {
+        auto plane = raw;
+        if (kind == 1)
+            plane.resize(plane.size()+4);
+        if (kind == 2)
+            plane.replace(plane.size()-4, 4, "\x00\x00\xc0\x7f", 4);
+        std::atomic<bool> enabled{true};
+        std::thread client([&] {
+            CameraUtils camera;
+            camera.initHTTPClient();
+            std::string received = "old";
+            assert(camera.readPlane(received, enabled) == (kind == 0));
+            assert(received == (kind ? std::string() : raw));
+        });
+        int peer = acceptRequest("jpegPicWithAppendData");
+        if (kind == 3)
+            enabled = false;
+        else
+        {
+            std::string body;
+            for (const auto &part : {std::string("{}"), jpeg, plane})
+                body += "--Raw\r\nContent-Length: " + std::to_string(part.size()) + "\r\n\r\n" + part + "\r\n";
+            body += "--Raw--\r\n";
+            assert(transmit(peer, "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary=Raw\r\n"
+                                  "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body));
+        }
+        client.join();
+        close(peer);
+    }
+    puts("PASS USB RAW preserves actual measurements and rejects bad, cancelled or overlong replies");
     auto capture = [&](const std::string &bytes, const std::string &lengthHeader,
                        const std::string &end, bool success) {
         std::string body;
