@@ -33,6 +33,11 @@ typedef struct settingsStorage_t
 
     // v3. Zero disables the respective idle and battery actions.
     uint32_t dimSeconds, offSeconds, warnMv, shutdownMv;
+
+    // v4. All local image processing and four-frame RAW capture are opt-in.
+    uint32_t previewScale; // 0 original, 1 bicubic, 2 edge-adaptive
+    uint32_t previewSpatial, previewTemporal, previewSharpness, previewLocalContrast; // 0..3
+    uint32_t previewSR, photoSR; // automatic preview / four-frame photo
 } settingsStorage_t;
 extern settingsStorage_t globalSettings;
 #define GRAPH_DATA_SOURCE_MAX 0

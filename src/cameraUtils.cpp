@@ -203,9 +203,9 @@ class CameraUtils::HttpClient : private httplib::ClientImpl
     const std::atomic<bool> *active;
     using Reply = std::unique_ptr<httplib::Response>;
     Reply request(const char *path, const std::string &data, const char *type,
-                  uint32_t timeoutMs, size_t limit)
+                  uint32_t timeoutMs, size_t limit, const std::atomic<bool> *enabled = nullptr)
     {
-        CameraStream stream(active, timeoutMs);
+        CameraStream stream(enabled ? enabled : active, timeoutMs);
         if (!stream.connectTo(host(), port()))
             return {};
         httplib::Request req;
@@ -237,9 +237,10 @@ public:
     {
         set_basic_auth(config.username, config.password);
     }
-    Reply Get(const char *path, uint32_t timeoutMs = 1500, size_t limit = 65536)
+    Reply Get(const char *path, uint32_t timeoutMs = 1500, size_t limit = 65536,
+              const std::atomic<bool> *enabled = nullptr)
     {
-        return request(path, {}, nullptr, timeoutMs, limit);
+        return request(path, {}, nullptr, timeoutMs, limit, enabled);
     }
     bool Put(const char *path, const std::string &data, const char *type)
     {
@@ -409,21 +410,40 @@ static bool splitCapture(const std::string &type, const std::string &body, std::
     return body.compare(pos, 2, "\r\n") == 0 && pos + 2 < body.size();
 }
 
-bool CameraUtils::readJpegWithExtra(const CaptureTarget &base, StorageError *error)
+bool CameraUtils::getPhoto(std::string (&parts)[3], uint32_t timeout, const std::atomic<bool> *enabled)
 {
-    if (error)
-        *error = StorageError::IO;
-    if (!cli || base.empty())
+    if (!cli)
         return false;
     auto res = cli->Get("/ISAPI/Thermal/channels/1/thermometry/jpegPicWithAppendData?format=json",
-                        3000, 2 * 1024 * 1024);
-    std::string parts[3];
+                        timeout, 2 * 1024 * 1024, enabled);
     if (!res ||
         !splitCapture(res->get_header_value("Content-Type"), res->body, parts) ||
         parts[1].size() < 4 || parts[1].compare(0, 2, "\xff\xd8") != 0 ||
         parts[2].size() < thermal::RawBytes || (active && !active->load()))
         return false;
-    return writeCapturePair(base, parts[2], parts[1], error);
+    return !enabled || enabled->load();
+}
+
+bool CameraUtils::readJpegWithExtra(const CaptureTarget &base, StorageError *error, PhotoBurst *burst)
+{
+    if (error)
+        *error = StorageError::IO;
+    const uint64_t started = monotonicMs();
+    std::string parts[3];
+    PhotoReceipt receipt;
+    if (burst)
+        burst->result = PhotoDetail::Unavailable;
+    if (base.empty() || !getPhoto(parts, 3000, nullptr) ||
+        !writeCapturePair(base, parts[2], parts[1], error, burst ? &receipt : nullptr))
+        return false;
+    // The first pair is durable before any optional work. On shutdown we
+    // still finish the first exposure, but cancel any additional exposures.
+    if (burst && burst->active.load())
+    {
+        try { burst->result = enhance(receipt, parts, burst->active, started); }
+        catch (const std::bad_alloc &) { burst->result = PhotoDetail::Unavailable; }
+    }
+    return true;
 }
 
 bool CameraUtils::setCenterMeasure(bool en)

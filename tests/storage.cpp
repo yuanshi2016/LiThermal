@@ -17,6 +17,7 @@
 
 static const char *jpegPath = "DCIM/CAP00000.jpeg";
 static const char *rawPath = "DCIM/CAP00000.raw";
+static const char *srPath = "DCIM/CAP00000.sr.jpg";
 static const char *videoPath = "DCIM/CAP00000.mjpeg";
 static const char *logPath = "DCIM/CAP00000.t.csv";
 static const std::string jpeg(12223, 'J'), raw(76800, 'R');
@@ -176,7 +177,7 @@ static void changes()
 {
     const auto target = reserve();
     StorageError error;
-    for (auto *late : {jpegPath, rawPath, videoPath, logPath})
+    for (auto *late : {jpegPath, rawPath, videoPath, logPath, srPath})
     {
         save(late);
         assert(!writeCapturePair(target, raw, jpeg, &error) && error == StorageError::Changed);
@@ -233,6 +234,36 @@ static ssize_t shortWrite(int fd, const void *data, size_t size)
     const auto n = syscall(SYS_write, fd, data, 123);
     writeHook = [](int, const void *, size_t) -> ssize_t { errno = ENOSPC; return -1; };
     return n;
+}
+
+static void superPhotoErrors()
+{
+    const auto target = reserve();
+    PhotoReceipt receipt;
+    assert(writeCapturePair(target, raw, jpeg, nullptr, &receipt));
+    auto extra = [&] { return appendSuperPhoto(receipt, jpeg.data(), jpeg.size()); };
+    const auto capacity = available;
+    available = StorageReserveBytes + jpeg.size() - 1;
+    assert(!extra() && access(srPath, F_OK) != 0);
+    available = capacity;
+    writeHook = shortWrite;
+    assert(!extra() && !writeHook && access(srPath, F_OK) != 0);
+    syncHook = [](int) { errno = EIO; return -1; };
+    assert(!extra() && !syncHook && access(srPath, F_OK) != 0);
+    assert(contents(jpegPath) == jpeg && contents(rawPath) == raw);
+    assert(extra() && contents(srPath) == jpeg && !extra());
+    assert(unlink(srPath) == 0);
+    syncHook = [](int) {
+        assert(rename("DCIM", "old") == 0 && mkdir("DCIM", 0700) == 0);
+        save(srPath);
+        return 0;
+    };
+    assert(!extra() && !syncHook && contents(srPath) == "host");
+    assert(unlink(srPath) == 0 && rmdir("DCIM") == 0 && rename("old", "DCIM") == 0);
+    assert(contents(jpegPath) == jpeg && contents(rawPath) == raw);
+    assert(unlink(jpegPath) == 0 && unlink(rawPath) == 0);
+    emptyAlbum();
+    puts("PASS SR space, short write, sync error, collision and card swap preserve first exposure");
 }
 
 static void writeErrors()
@@ -314,6 +345,7 @@ int main()
     capacity();
     changes();
     writeErrors();
+    superPhotoErrors();
     simultaneous();
     assert(handles() == before);
     assert(rmdir("DCIM") == 0 && chdir("/") == 0 && rmdir(root) == 0);

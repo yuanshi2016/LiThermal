@@ -398,6 +398,7 @@ void camera_ui_update()
     unsigned brightness, contrast;
     device::previewTone(globalSettings, brightness, contrast);
     videoPlayer.setPreviewTone(brightness, contrast);
+    videoPlayer.setPreviewQuality(device::previewQuality(globalSettings));
     const bool blank = HAL::screenBlank();
     const bool hidePreview = blank || galleryCoversPreview() || device::coversPreview();
     if (covered != hidePreview)
@@ -462,7 +463,20 @@ void camera_ui_update()
         timelineNotice.show("TEMP LOG ERROR", true);
     }
     if (events.photoSaved)
+    {
         flash();
+        switch (events.detail)
+        {
+        case PhotoDetail::Enhanced: camera_notice("SR + RAW SAVED"); break;
+        case PhotoDetail::LowDetail: camera_notice("ORIGINAL - FLAT"); break;
+        case PhotoDetail::Motion: camera_notice("ORIGINAL - MOTION"); break;
+        case PhotoDetail::NoShift: camera_notice("ORIGINAL - NO SHIFT"); break;
+        case PhotoDetail::Invalid: camera_notice("ORIGINAL - NO SR"); break;
+        case PhotoDetail::Unavailable: camera_notice("ORIGINAL SAVED"); break;
+        case PhotoDetail::WriteFailed: camera_save_error("SR SAVE ERROR"); break;
+        default: break;
+        }
+    }
     if (events.photoFailed && events.settingsFailed)
         camera_save_error("SAVE ERROR");
     else if (events.photoFailed)
@@ -543,13 +557,16 @@ void camera_take_photo_from_stream() try
         }
     }
     const auto base = allocateCaptureTarget();
-    if (!base || !cameraWorker.capture(base, std::move(pixels)))
+    const bool enhanced = globalSettings.photoSR && !globalSettings.preserveUI;
+    if (!base || !cameraWorker.capture(base, std::move(pixels), enhanced))
     {
         if (galleryIndexBusy())
             camera_notice("GALLERY SCANNING");
         else
             camera_save_error("PHOTO ERROR");
     }
+    else if (enhanced)
+        camera_notice("SR CAPTURE...");
 }
 catch (const std::bad_alloc &)
 {

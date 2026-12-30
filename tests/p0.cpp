@@ -34,7 +34,7 @@ bool CameraUtils::setColorPalette(int) { ++paletteWrites; return true; }
 bool CameraUtils::setDigitalNoiceReduce(int, int, int) { return true; }
 bool CameraUtils::setDigitalDetailEnhancement(bool, int) { return true; }
 bool CameraUtils::calibrateManually() { return false; }
-bool CameraUtils::readJpegWithExtra(const CaptureTarget &, StorageError *) { return false; }
+bool CameraUtils::readJpegWithExtra(const CaptureTarget &, StorageError *, PhotoBurst *) { return false; }
 bool settings_write(const settingsStorage_t &s) { return s.brightness != 42; }
 TemperatureSample CameraUtils::getTemperature()
 {

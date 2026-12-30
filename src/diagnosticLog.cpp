@@ -115,6 +115,9 @@ std::string DiagnosticLog::report(const DiagnosticSnapshot &s, const History &lo
     field("decoded", s.video.decoded);
     field("converted", s.video.converted);
     field("skipped", s.video.skipped);
+    field("sr_merged", s.video.srMerged);
+    field("sr_rejected", s.video.srRejected);
+    field("sr_skipped", s.video.srSkipped);
     field("delivered", s.video.delivered);
     field("replaced", s.video.replaced);
     field("reconnects", s.video.reconnects);

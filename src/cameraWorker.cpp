@@ -48,7 +48,7 @@ void CameraWorker::start()
     sampling = {};
     palette = center = cursors = noise = detail = {};
     pending = {};
-    calibrate = false;
+    calibrate = calibrating = false;
     sampler = std::thread(&CameraWorker::sample, this);
     controller = std::thread(&CameraWorker::control, this);
     saver = std::thread(&CameraWorker::save, this);
@@ -61,6 +61,7 @@ bool CameraWorker::stop()
         running = false;
         sampleActive = false;
         controlActive = false;
+        burstActive = false;
         // The saver still owns its accepted photo, including its RAW deadline.
     }
     sampleWake.notify_one();
@@ -86,6 +87,7 @@ void CameraWorker::requestCalibration()
         return;
     }
     calibrate = true;
+    burstActive = false;
     controlWake.notify_one();
 }
 
@@ -105,13 +107,15 @@ bool CameraWorker::capturePending()
     return captureSession != 0;
 }
 
-bool CameraWorker::capture(const CaptureTarget &base, std::vector<uint8_t> pixels)
+bool CameraWorker::capture(const CaptureTarget &base, std::vector<uint8_t> pixels, bool enhanced)
 {
     std::lock_guard<std::mutex> lock(mutex);
     if (!running || !session || captureSession || base.empty())
         return false;
     basename = base;
     rawActive = pixels.empty();
+    captureEnhanced = enhanced && pixels.empty();
+    burstActive = captureEnhanced && !calibrate && !calibrating;
     snapshot = std::move(pixels);
     captureSession = session;
     saveWake.notify_one();
@@ -165,6 +169,7 @@ TemperatureSample CameraWorker::update(uint32_t id, bool live, const settingsSto
         session = id;
         controlActive = false;
         rawActive = false;
+        burstActive = false;
         palette = center = cursors = noise = detail = {};
         events.calibrationFailed |= calibrate;
         calibrate = false;
@@ -304,18 +309,23 @@ void CameraWorker::save()
             auto base = std::move(basename);
             auto pixels = std::move(snapshot);
             const bool sameSession = rawActive && session == captureSession;
+            const bool enhanced = captureEnhanced;
             lock.unlock();
             // A copied screen is self-contained. A queued RAW request must
             // never be sent to a replacement camera connection.
             StorageError error = StorageError::None;
+            PhotoBurst burst{burstActive};
             bool outOfMemory = false;
             const bool ok = attempt([&] {
-                return pixels.empty() ? sameSession && camera.readJpegWithExtra(base, &error) :
+                return pixels.empty() ? sameSession && camera.readJpegWithExtra(base, &error, enhanced ? &burst : nullptr) :
                                         encodePhoto(base, pixels, &error);
             }, &outOfMemory);
             lock.lock();
             if (ok)
+            {
                 pending.photoSaved = true;
+                pending.detail = enhanced ? burst.result : PhotoDetail::Off;
+            }
             else
             {
                 pending.photoFailed = true;
@@ -323,6 +333,7 @@ void CameraWorker::save()
                 pending.photoError = error == StorageError::None ? StorageError::IO : error;
             }
             rawActive = false;
+            burstActive = false;
             captureSession = 0;
             lock.unlock();
         }
@@ -351,10 +362,12 @@ void CameraWorker::control()
         if (calibrate)
         {
             calibrate = false;
+            calibrating = true;
             controlActive = true;
             lock.unlock();
             const bool ok = attempt([&] { return camera.calibrateManually(); });
             lock.lock();
+            calibrating = false;
             if (controlActive && !ok)
                 pending.calibrationFailed = true;
             continue;

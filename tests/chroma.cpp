@@ -17,11 +17,15 @@ static void check(const char *name, int expectedFormat)
     assert(first.params->width == PreviewWidth && first.params->height == PreviewHeight);
     alignas(32) static uint8_t pixels[PreviewBytes + AV_INPUT_BUFFER_PADDING_SIZE];
     const int bgra[][4] = {{32,32,224,255}, {32,224,32,255}, {224,32,32,255}, {128,128,128,255}};
-    for (int iteration = 0; iteration < 3; ++iteration)
+    // Exercise both the original path and the full filter chain with the
+    // actual 4:2:0 and 4:2:2 media libraries, including native-size bypass.
+    for (int iteration = 0; iteration < 6; ++iteration)
     {
         memset(pixels, 0xa5, sizeof(pixels));
         assert(!codec.convert(pixels, PreviewBytes - 1));
-        assert(codec.convert(pixels, PreviewBytes));
+        const auto quality = iteration < 3 ? PreviewQuality{} : PreviewQuality{2,3,3,3,3,1};
+        assert(codec.convert(pixels, PreviewBytes, quality.pack(), 1000 + iteration * 40));
+        assert(codec.fusion() == (iteration < 3 ? PreviewFusion::Off : PreviewFusion::Skipped));
         for (int y = 0; y < PreviewHeight; ++y)
         {
             for (int x = 0; x < PreviewWidth; ++x)
@@ -39,7 +43,7 @@ static void check(const char *name, int expectedFormat)
         for (size_t i = PreviewBytes; i < sizeof(pixels); ++i)
             assert(pixels[i] == 0xa5);
     }
-    printf("PASS %s 320x240, correct BGRA across all rows and intact guard bytes\n", name);
+    printf("PASS %s 320x240, neutral and enhanced BGRA with intact guard bytes\n", name);
 }
 
 int main()

@@ -83,6 +83,22 @@ void VideoPlayer::setPreviewTone(unsigned brightness, unsigned contrast)
     previewTone.store(tone, std::memory_order_relaxed);
 }
 
+void VideoPlayer::setPreviewQuality(const PreviewQuality &quality)
+{
+    const unsigned code = quality.pack();
+    if (previewQuality.load() == code)
+        return;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (previewQuality.exchange(code) != code)
+    {
+        // A complete off/on switch can happen between decoder reads.
+        // Invalidate the old filter history without toggling visibility.
+        previewEpoch += 2;
+        pending = false;
+        pendingSinceUs = 0;
+    }
+}
+
 void VideoPlayer::setStatsEnabled(bool enabled)
 {
     std::lock_guard<std::mutex> lock(mutex);
@@ -163,6 +179,7 @@ void VideoPlayer::run(const std::string &url)
         linkReady = cameraReady;
         if (cameraReady && codec.open(url.c_str()))
         {
+            PreviewBudget budget;
             uint64_t lastLog = monotonicMs();
             bool first = true;
             unsigned previousEpoch = statsEpoch;
@@ -178,14 +195,19 @@ void VideoPlayer::run(const std::string &url)
                 const unsigned view = previewEpoch;
                 const bool visible = !(view & 1u);
                 const uint64_t received = monotonicMs();
-                const uint64_t decodedAt = timed ? av_gettime_relative() : 0;
+                const unsigned quality = previewQuality.load();
+                const bool timeConversion = timed || (visible && PreviewQuality::unpack(quality).superResolution);
+                const uint64_t decodedAt = timeConversion ? av_gettime_relative() : 0;
                 if (visible)
                 {
-                    if (!codec.convert(buffers[writing], sizeof(buffers[writing])))
+                    if (!codec.convert(buffers[writing], sizeof(buffers[writing]), quality, received, view,
+                                       budget.allow(received, view)))
                         break;
                     tone.apply(buffers[writing], previewTone.load(std::memory_order_relaxed));
                 }
-                const uint64_t convertUs = timed && visible ? av_gettime_relative() - decodedAt : 0;
+                const uint64_t convertUs = timeConversion && visible ? av_gettime_relative() - decodedAt : 0;
+                if (visible)
+                    budget.account(received, convertUs, codec.fusion());
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     const bool measure = timed && window == statsEpoch;
@@ -208,6 +230,9 @@ void VideoPlayer::run(const std::string &url)
                             ++counters.converted;
                             counters.convertUs += convertUs;
                             counters.maxConvertUs = std::max(counters.maxConvertUs, convertUs);
+                            counters.srMerged += codec.fusion() == PreviewFusion::Merged;
+                            counters.srRejected += codec.fusion() == PreviewFusion::Rejected;
+                            counters.srSkipped += codec.fusion() == PreviewFusion::Skipped;
                         }
                         else
                             ++counters.skipped;

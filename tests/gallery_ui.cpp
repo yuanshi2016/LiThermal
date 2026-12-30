@@ -594,6 +594,48 @@ static void timedVideo()
     puts("PASS timed MJPEG, exact-frame values, hidden frozen samples, damaged log fallback and safe group deletion");
 }
 
+static void superPhotos()
+{
+    const auto original = jpeg(64), raw = rawPlane(24.5f), view = jpeg(210);
+    std::vector<uint8_t> tagged(view.begin(), view.end());
+    assert(tagSuperPhoto(tagged, raw, original));
+    std::string display(tagged.begin(), tagged.end());
+    for (int damaged = 0; damaged < 4; ++damaged)
+    {
+        save("CAP00047.jpeg", damaged == 1 ? jpeg(112) : original);
+        save("CAP00047.raw", damaged == 2 ? rawPlane(30) : raw);
+        if (damaged == 3)
+            display[display.size() / 2] ^= 1;
+        save("CAP00047.sr.jpg", display);
+        openStill(47);
+        assert(!showingSr && std::abs(fullColor() - (damaged == 1 ? 112 : 64)) < 5);
+        const auto *first = lv_canvas_get_img(fullscreen)->data;
+        rotate(-1);
+        if (!damaged)
+        {
+            assert(srImage && srHint && showingSr);
+            const auto *shown = lv_canvas_get_img(fullscreen)->data;
+            assert(first != shown);
+            assert(std::abs(reinterpret_cast<const lv_color_t *>(shown)[160 + 120 * PreviewWidth].ch.red - 210) < 5);
+            rotate(1);
+            assert(!showingSr && lv_canvas_get_img(fullscreen)->data == first);
+            rotate(1);
+        }
+        else
+            assert(!srImage && !srHint && !showingSr && lv_canvas_get_img(fullscreen)->data == first);
+        press(2);
+        assert(review.visible());
+        back();
+        back();
+        assert(!srImage && !srHint && !showingSr);
+        confirmDelete();
+        assert(current_mode == MODE_MAINPAGE);
+        for (auto name : {"CAP00047.jpeg", "CAP00047.raw", "CAP00047.sr.jpg"})
+            assert(access(name, F_OK) != 0);
+    }
+    puts("PASS SR toggle, RAW review, same-name source replacement, damaged display and group deletion");
+}
+
 static void comparePhotos()
 {
     // Keep the reference across the trip back to the camera. The second
@@ -797,6 +839,7 @@ int main()
     reversalAndReplacement();
     videoReplacement();
     timedVideo();
+    superPhotos();
     comparePhotos();
     stopDuringExport();
     cleanupTests(initialDescriptors);

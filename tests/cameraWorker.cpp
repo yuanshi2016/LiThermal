@@ -129,9 +129,21 @@ TemperatureSample CameraUtils::getTemperature()
     return sample;
 }
 
-bool CameraUtils::readJpegWithExtra(const CaptureTarget &target, StorageError *error)
+bool CameraUtils::readJpegWithExtra(const CaptureTarget &target, StorageError *error, PhotoBurst *burst)
 {
     assert(this == owner && error);
+    if (burst)
+    {
+        if (target.base == "during-calibration")
+            assert(!burst->active);
+        else
+        {
+            assert(target.base == "before-calibration" && burst->active);
+            stall(Operation::Raw);
+            assert(!burst->active);
+        }
+        return true;
+    }
     if (target.base == "no-memory")
         throw std::bad_alloc();
     ++rawPhotos;
@@ -301,6 +313,10 @@ int main()
             state = TemperatureState::Valid;
             fresh();
             assert(waiting == Operation::Calibration);
+            assert(worker.capture("during-calibration", {}, true));
+            waitFor([&] { return !worker.capturePending(); });
+            poll();
+            assert(events.photoSaved && events.detail == PhotoDetail::Unavailable);
         }
         if (op == Operation::Palette)
         {
@@ -327,6 +343,16 @@ int main()
             assert(centers > before);
     }
     puts("PASS slow controls and calibration do not starve samples, obsolete completions are discarded");
+
+    blocked = Operation::Raw;
+    assert(worker.capture("before-calibration", {}, true));
+    waitFor([] { return waiting == Operation::Raw; });
+    worker.requestCalibration();
+    blocked = Operation::None;
+    waitFor([&] { return !worker.capturePending(); });
+    poll();
+    assert(events.photoSaved && events.detail == PhotoDetail::Unavailable);
+    puts("PASS calibration skips new bursts and cancels optional frames of an active burst");
 
     // A pause in either consumer cannot publish an old sample on resume.
     // The other consumer still receives the read that was in progress.

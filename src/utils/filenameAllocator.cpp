@@ -19,7 +19,7 @@ namespace
 {
 constexpr int capacity = 100000;
 // Move the cover last so an incomplete staging operation can be recovered.
-const char *const extensions[] = {".raw", RecordingTimelineSuffix, ".mjpeg", ".jpeg"};
+const char *const extensions[] = {".raw", SuperPhotoSuffix, RecordingTimelineSuffix, ".mjpeg", ".jpeg"};
 static_assert(sizeof(extensions) / sizeof(extensions[0]) == GalleryCapture::Count, "Missing capture extension");
 
 struct GalleryIndex
@@ -295,7 +295,9 @@ struct Removal : MediaStage
     {
         GalleryCapture current;
         if (!inspectCapture(album, shown.id, current) || !current.sameGroup(shown) ||
-            (current.files[GalleryCapture::Timeline].st_mode && !current.hasVideo()))
+            (current.files[GalleryCapture::Timeline].st_mode && !current.hasVideo()) ||
+            (current.files[GalleryCapture::SuperPhoto].st_mode &&
+             (current.hasVideo() || !current.files[GalleryCapture::Raw].st_mode)))
             return false;
         for (int i = 0; i < GalleryCapture::Count; ++i)
         {
@@ -360,7 +362,7 @@ struct Removal : MediaStage
     {
         // Delete the potentially large video last. A failed later unlink can
         // still recover smaller companions from their open file descriptors.
-        for (auto i : {GalleryCapture::Raw, GalleryCapture::Timeline,
+        for (auto i : {GalleryCapture::Raw, GalleryCapture::SuperPhoto, GalleryCapture::Timeline,
                        GalleryCapture::Cover, GalleryCapture::Video})
         {
             auto &p = parts[i];
@@ -858,6 +860,19 @@ int openGalleryRaw(const char *directory, const GalleryCapture &shown)
     if (dir < 0)
         return -1;
     const int fd = openPart(dir, shown, GalleryCapture::Raw);
+    close(dir);
+    return fd;
+}
+
+int openGallerySuperPhoto(const char *directory, const GalleryCapture &shown)
+{
+    const auto &extra = shown.files[GalleryCapture::SuperPhoto];
+    if (!S_ISREG(extra.st_mode) || extra.st_nlink != 1 || extra.st_dev != shown.directoryDevice)
+        return -1;
+    const int dir = shown.openPhotoDirectory(directory);
+    if (dir < 0)
+        return -1;
+    const int fd = openPart(dir, shown, GalleryCapture::SuperPhoto);
     close(dir);
     return fd;
 }

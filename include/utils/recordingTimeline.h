@@ -7,7 +7,8 @@ namespace timeline
 // Apply the same byte-wise CRC to a stream of packets or CSV batches. This
 // checks accidental edits while a recording is being appended.
 uint32_t checksum(const uint8_t *data, unsigned size, uint32_t previous = 0);
-bool verifyChecksum(int fd, int64_t bytes, uint32_t expected);
+// Verify [offset, bytes) without changing the caller's stream position.
+bool verifyChecksum(int fd, int64_t bytes, uint32_t expected, int64_t offset = 0);
 
 // Captured at packet admission. The disk worker must never substitute a later
 // reading for this frame, even when it has been stalled for several seconds.

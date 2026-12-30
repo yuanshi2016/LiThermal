@@ -13,6 +13,7 @@ struct VideoStats
     bool enabled = false;
     uint64_t decoded = 0, converted = 0, skipped = 0;
     uint64_t delivered = 0, replaced = 0, reconnects = 0;
+    uint64_t srMerged = 0, srRejected = 0, srSkipped = 0;
     uint64_t decodeUs = 0, convertUs = 0, deliveryUs = 0;
     uint64_t maxDecodeUs = 0, maxConvertUs = 0, maxDeliveryUs = 0;
 };
@@ -51,6 +52,7 @@ public:
     void setPreviewVisible(bool visible);
     // Display only. Each control ranges from 0 to 100, neutral at 50.
     void setPreviewTone(unsigned brightness, unsigned contrast);
+    void setPreviewQuality(const PreviewQuality &quality);
     void setStatsEnabled(bool enabled);
     VideoStats stats();
     void watchStorage(const char *directory) { recorder.watchStorage(directory); }
@@ -71,6 +73,7 @@ private:
     std::atomic<unsigned> previewEpoch{0}, statsEpoch{0};
     // Publish the pair atomically, so one entire frame uses one setting.
     std::atomic<unsigned> previewTone{50u | (50u << 8)};
+    std::atomic<unsigned> previewQuality{0};
     VideoStats counters;
     uint64_t pendingSinceUs = 0;
     // The decoder writes into its own slot without holding the UI lock.

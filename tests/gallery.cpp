@@ -214,14 +214,15 @@ static void fileTests(const std::string &dir)
     assert(getPrevImage(12) == 0 && getPrevImage(INT_MIN) == 99999);
     assert(!removeCapture(1) && !removeCapture(2) && getLastImageID() == 6);
 
-    // Files can arrive after scanning. Check all three suffixes, including dangling links.
+    // Files can arrive after scanning. Check companions and dangling links.
     createFile("CAP00006.raw");
     createFile("CAP00007.mjpeg");
     createFile("CAP00008.jpeg");
     assert(mkdir("CAP00009.raw", 0700) == 0);
     assert(symlink("absent", "CAP00010.jpeg") == 0);
-    checkAllocation(dir, 11);
+    createFile("CAP00011.sr.jpg");
     checkAllocation(dir, 13);
+    removeFile("CAP00011.sr.jpg");
     assert(getTotalImages() == 3);
     assert(beginGalleryScan(dir.c_str()) && galleryIndexBusy());
     assert(scanGalleryBatch(1) == GalleryScan::Reading);

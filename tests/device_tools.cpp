@@ -52,6 +52,18 @@ static bool inspect(lv_obj_t *obj, const char *text = nullptr)
         }
         return text && !std::strcmp(lv_label_get_text(obj), text);
     }
+    // A long selected value must also leave its name visible in the same row.
+    if (lv_obj_get_child_cnt(obj) == 2)
+    {
+        auto *name = lv_obj_get_child(obj, 0), *value = lv_obj_get_child(obj, 1);
+        if (lv_obj_check_type(name, &lv_label_class) && lv_obj_check_type(value, &lv_label_class))
+        {
+            lv_area_t a{}, b{};
+            lv_obj_get_coords(name, &a);
+            lv_obj_get_coords(value, &b);
+            assert(a.x2 < b.x1);
+        }
+    }
     bool found = false;
     for (uint32_t i = 0; i < lv_obj_get_child_cnt(obj); ++i)
         found |= inspect(lv_obj_get_child(obj, i), text);
@@ -87,6 +99,131 @@ static void act(int steps = 0, bool enter = false, bool back = false, bool quit 
 static void press(Action expected = Action::None) { act(0, true, false, false, expected); }
 static void cancel() { act(0, false, true); }
 static void check(const char *value) { assert(inspect(lv_layer_sys(), value)); }
+
+static void localQuality()
+{
+    auto &s = globalSettings;
+    s.imageBrightness = 39;
+    s.imageContrast = 65;
+    const auto tone = [&](unsigned expectedB, unsigned expectedC) {
+        unsigned b, c;
+        device::previewTone(s, b, c);
+        assert(b == expectedB && c == expectedC);
+    };
+    const auto all = [&](unsigned sr) {
+        const auto q = device::previewQuality(s);
+        assert(q.scale == 2 && q.spatial == 3 && q.temporal == 3 && q.sharpness == 3 &&
+               q.localContrast == 3 && q.superResolution == sr);
+        tone(39, 65);
+    };
+    const auto bypass = [&] {
+        assert(!device::coversPreview());
+        const auto q = device::previewQuality(s);
+        assert(!q.scale && !q.spatial && !q.temporal && !q.sharpness && !q.localContrast &&
+               !q.superResolution);
+        tone(50, 50);
+    };
+    const auto background = lv_color_hex(0x5f294d);
+    lv_obj_set_style_bg_color(lv_scr_act(), background, 0);
+    device::open();
+    press();
+    check("预览调节");
+    act(2);
+    press();
+    check("本机画质");
+    const unsigned PreviewQuality::*fields[] = {
+        &PreviewQuality::scale, &PreviewQuality::spatial, &PreviewQuality::temporal,
+        &PreviewQuality::sharpness, &PreviewQuality::localContrast
+    };
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        const auto last = s;
+        press();
+        assert(!device::coversPreview() && screen[90][160].full == background.full);
+        act(INT_MAX);
+        const unsigned high = i ? 3 : 2;
+        tone(39, 65);
+        assert(device::previewQuality(s).*fields[i] == high);
+        assert(!std::memcmp(&s, &last, sizeof(s)));
+        act(0, true, true);
+        assert(device::coversPreview() && device::previewQuality(s).*fields[i] == 0);
+        press();
+        act(1);
+        assert(device::previewQuality(s).*fields[i] == 1);
+        act(1);
+        assert(device::previewQuality(s).*fields[i] == 2);
+        act(1);
+        press(Action::Save);
+        assert(device::previewQuality(s).*fields[i] == high);
+        act(1);
+    }
+    all(0);
+    render("quality");
+    press(); // Compare is also available directly after the five local controls.
+    bypass();
+    act(-1);
+    all(0);
+    cancel();
+    assert(device::coversPreview());
+    cancel(); // Return to the original row in View.
+    check("03 / 06");
+    check("预览调节");
+    act(1);
+    press();
+    act(1);
+    all(1);
+    assert(!s.previewSR);
+    press(Action::Save);
+    assert(s.previewSR == 1);
+    act(1);
+    press();
+    act(INT_MAX);
+    check("<  四帧  >");
+    assert(!s.photoSR && device::coversPreview());
+    press(Action::Save);
+    assert(s.photoSR == 1);
+    render("preview-settings");
+    s.preserveUI = 1;
+    act(1);
+    act(-1);
+    check("四帧 (暂停)");
+    check("需关闭照片保留UI才能拍照超分");
+    press();
+    act(-1);
+    press(Action::Save);
+    assert(!s.photoSR && s.preserveUI);
+    s.preserveUI = 0;
+    act(1);
+    const auto saved = s;
+    press();
+    check("模组原图    旋转切换    F2 返回");
+    bypass();
+    act(1);
+    check("当前画质    旋转切换    F2 返回");
+    all(1);
+    act(-1);
+    bypass();
+    press();
+    assert(device::coversPreview());
+    all(1);
+    press();
+    bypass();
+    act(1, true, false, true, Action::Close);
+    all(1);
+    assert(!std::memcmp(&s, &saved, sizeof(s)));
+
+    // F3 cancels an in-flight adjustment at any depth without storing it.
+    device::open();
+    press();
+    act(2);
+    press();
+    press();
+    act(INT_MIN);
+    assert(!device::previewQuality(s).scale && s.previewScale == 2);
+    act(0, true, false, true, Action::Close);
+    all(1);
+    puts("PASS local filtering drafts, preserved camera settings, temporary A/B and RAW capture guard");
+}
 
 int main()
 {
@@ -267,8 +404,13 @@ int main()
         act(0, true, false, true, Action::Close);
         assert(!device::coversPreview() && s.imageBrightness == 50);
     }
+    localQuality();
     device::open();
+    press();
+    act(-1);
+    press();
+    assert(!device::previewQuality(s).scale);
     lv_disp_remove(display);
-    assert(!device::coversPreview());
+    assert(!device::coversPreview() && device::previewQuality(s).scale == s.previewScale);
     puts("PASS tool pages, label bounds, preview drafts, thresholds, actions and close priority");
 }

@@ -22,12 +22,15 @@ namespace
 // extensions so the legacy header, fields and tail retain their offsets.
 constexpr uint32_t Head = 0x80000001, Tail = 0x1715600D;
 constexpr uint32_t Magic = 0x5354494c; // LITS in little endian
-constexpr uint32_t Version = 3;
+constexpr uint32_t Version = 4;
 constexpr size_t LegacySize = 14 * sizeof(uint32_t);
 static_assert(offsetof(settingsStorage_t, __tail) + 4 == LegacySize, "Legacy settings changed");
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "LiThermal settings use little endian");
 constexpr size_t ExtraBytes = sizeof(settingsStorage_t) - LegacySize;
-constexpr uint32_t extensionLengths[] = {0, 0, 13 * sizeof(uint32_t), 17 * sizeof(uint32_t)};
+constexpr uint32_t extensionLengths[] = {0, 0, 13 * sizeof(uint32_t), 17 * sizeof(uint32_t),
+                                         24 * sizeof(uint32_t)};
+static_assert(offsetof(settingsStorage_t, previewScale) == LegacySize + extensionLengths[3],
+              "Preserve the v3 layout");
 static_assert(ExtraBytes == extensionLengths[Version], "Version the settings extension");
 constexpr size_t PrefixSize = LegacySize + 3 * sizeof(uint32_t);
 constexpr size_t RecordSize = PrefixSize + ExtraBytes + sizeof(uint32_t);
@@ -242,7 +245,10 @@ bool settings_valid(const settingsStorage_t &s)
            (!s.dimSeconds || !s.offSeconds || s.dimSeconds < s.offSeconds) &&
            (!s.warnMv || validBatteryMv(s.warnMv)) &&
            (!s.shutdownMv || validBatteryMv(s.shutdownMv)) &&
-           (!s.warnMv || s.shutdownMv <= s.warnMv);
+           (!s.warnMv || s.shutdownMv <= s.warnMv) &&
+           s.previewScale <= 2 && s.previewSpatial <= 3 && s.previewTemporal <= 3 &&
+           s.previewSharpness <= 3 && s.previewLocalContrast <= 3 &&
+           s.previewSR <= 1 && s.photoSR <= 1;
 }
 
 void settings_default() { globalSettings = defaults(); }

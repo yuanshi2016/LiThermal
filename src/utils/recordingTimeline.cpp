@@ -16,11 +16,13 @@ uint32_t checksum(const uint8_t *data, unsigned size, uint32_t previous)
     return av_crc(av_crc_get_table(AV_CRC_32_IEEE_LE), previous ^ UINT32_MAX, data, size) ^ UINT32_MAX;
 }
 
-bool verifyChecksum(int fd, int64_t bytes, uint32_t expected)
+bool verifyChecksum(int fd, int64_t bytes, uint32_t expected, int64_t offset)
 {
+    if (offset < 0 || offset >= bytes)
+        return false;
     uint8_t block[16384];
     uint32_t crc = 0;
-    for (int64_t offset = 0; offset < bytes;)
+    while (offset < bytes)
     {
         const auto n = pread(fd, block, std::min<int64_t>(sizeof(block), bytes - offset), offset);
         if (n < 0 && errno == EINTR)

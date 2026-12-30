@@ -30,7 +30,7 @@ bool CameraUtils::setColorPalette(int value) { return value != 5; }
 bool CameraUtils::setDigitalNoiceReduce(int, int, int) { return true; }
 bool CameraUtils::setDigitalDetailEnhancement(bool, int) { return true; }
 bool CameraUtils::calibrateManually() { return true; }
-bool CameraUtils::readJpegWithExtra(const CaptureTarget &, StorageError *) { return false; }
+bool CameraUtils::readJpegWithExtra(const CaptureTarget &, StorageError *, PhotoBurst *) { return false; }
 bool settings_write(const settingsStorage_t &) { return true; }
 TemperatureSample CameraUtils::getTemperature()
 {
@@ -350,6 +350,10 @@ static void soak(int peer, int minutes)
                 current_mode = MODE_MAINPAGE;
             }
             globalSettings.imageContrast = tick >= 1000 && tick < 1400 ? 65 : 50;
+            globalSettings.previewSR = tick >= 1200 && tick < 2200;
+            globalSettings.previewTemporal = globalSettings.previewSR ? 2 : 0;
+            globalSettings.previewSpatial = globalSettings.previewSharpness =
+                globalSettings.previewLocalContrast = globalSettings.previewSR;
             camera_ui_update();
             lv_timer_handler();
             const auto stats = videoPlayer.stats();
@@ -360,6 +364,7 @@ static void soak(int peer, int minutes)
             std::this_thread::sleep_until(next);
         }
         assert(!delays.empty() && !camera_media_busy() && !camera_recent_save_error());
+        assert(old.srSkipped > before.srSkipped && old.srMerged == before.srMerged);
         std::sort(delays.begin(), delays.end());
         printf("%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%lu,%d\n", minute + 1,
                (unsigned long long)(old.decoded - before.decoded),

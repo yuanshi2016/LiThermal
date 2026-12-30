@@ -1,4 +1,5 @@
 #pragma once
+#include "previewQuality.h"
 #include <atomic>
 #include <stdint.h>
 #include <memory>
@@ -38,7 +39,9 @@ public:
     void closeInput();
     // Optional decoder timing in microseconds, excluding demux/network waits.
     bool readFrame(uint64_t *decodeUs = nullptr);
-    bool convert(uint8_t *pixels, size_t capacity);
+    bool convert(uint8_t *pixels, size_t capacity, unsigned quality = 0,
+                 uint64_t frameMs = 0, unsigned epoch = 0, bool allowFusion = true);
+    PreviewFusion fusion() const { return preview.fusion(); }
     EncodedFrame referenceFrame(bool first) const;
     unsigned packetBytes() const
     {
@@ -51,7 +54,7 @@ private:
     AVCodecContext *decoder = nullptr;
     AVFrame *frame = nullptr;
     AVPacket *packet = nullptr;
-    SwsContext *scale = nullptr;
+    PreviewFilter preview;
     int streamIndex = -1;
     int64_t deadline = 0;
     static int interrupt(void *opaque);

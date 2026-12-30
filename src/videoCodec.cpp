@@ -58,8 +58,7 @@ void VideoCodec::closeInput()
     avcodec_free_context(&decoder);
     av_frame_free(&frame);
     av_packet_free(&packet);
-    sws_freeContext(scale);
-    scale = nullptr;
+    preview.reset();
     streamIndex = -1;
 }
 
@@ -96,24 +95,10 @@ bool VideoCodec::readFrame(uint64_t *decodeUs)
     return false;
 }
 
-bool VideoCodec::convert(uint8_t *pixels, size_t capacity)
+bool VideoCodec::convert(uint8_t *pixels, size_t capacity, unsigned quality,
+                         uint64_t frameMs, unsigned epoch, bool allowFusion)
 {
-    if (!frame || !pixels || capacity < PreviewBytes || !frame->data[0])
-        return false;
-    // The Tina ARM FFmpeg 4.4 fast path can return 0 rows for a complete,
-    // same-size YUV420/422 conversion. Accurate rounding selects a path that
-    // reports the true height, so incomplete output can still be rejected.
-    const int flags = SWS_POINT | SWS_ACCURATE_RND;
-    scale = sws_getCachedContext(scale, frame->width, frame->height,
-                                 static_cast<AVPixelFormat>(frame->format),
-                                 PreviewWidth, PreviewHeight, AV_PIX_FMT_BGRA,
-                                 flags, nullptr, nullptr, nullptr);
-    if (!scale)
-        return false;
-    uint8_t *dst[4] = {pixels};
-    int stride[4] = {PreviewWidth * 4};
-    return sws_scale(scale, frame->data, frame->linesize, 0, frame->height,
-                     dst, stride) == PreviewHeight;
+    return frame && preview.convert(*frame, pixels, capacity, quality, frameMs, epoch, allowFusion);
 }
 
 EncodedFrame VideoCodec::referenceFrame(bool first) const

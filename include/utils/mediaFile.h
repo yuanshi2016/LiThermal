@@ -10,6 +10,7 @@ enum class StorageError { None, Full, ReadOnly, Changed, IO };
 // Leave room for directory updates and for finishing an existing capture.
 constexpr uint64_t StorageReserveBytes = 2 * 1024 * 1024;
 constexpr const char *RecordingTimelineSuffix = ".t.csv";
+constexpr const char *SuperPhotoSuffix = ".sr.jpg";
 
 struct StorageInfo
 {
@@ -64,5 +65,12 @@ bool writeMediaPart(int dir, const std::string &name, const void *data, size_t s
                     MediaIdentity &identity, StorageError &error);
 bool writeNewFile(const std::string &path, const void *data, size_t size);
 bool writePhoto(const CaptureTarget &target, const void *jpeg, size_t size, StorageError *error = nullptr);
+// A delayed companion must not be attached to a replacement photo or card.
+struct PhotoReceipt
+{
+    CaptureTarget target;
+    MediaIdentity raw, jpeg;
+};
 bool writeCapturePair(const CaptureTarget &target, const std::string &raw, const std::string &jpeg,
-                      StorageError *error = nullptr);
+                      StorageError *error = nullptr, PhotoReceipt *receipt = nullptr);
+bool appendSuperPhoto(const PhotoReceipt &photo, const void *data, size_t size);

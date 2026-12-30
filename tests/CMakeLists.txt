@@ -12,7 +12,8 @@ function(add_thermal_test name timeout)
     set_tests_properties(${name} PROPERTIES TIMEOUT ${timeout})
 endfunction()
 
-set(video_sources ../src/videoCodec.cpp ../src/videoPlayer.cpp
+set(codec_sources ../src/videoCodec.cpp ../src/previewQuality.cpp)
+set(video_sources ${codec_sources} ../src/videoPlayer.cpp
     ../src/videoRecorder.cpp ../src/recordingFile.cpp ../src/utils/recordingTimeline.cpp)
 set(temperature_sources ../src/temperature.cpp ../src/cJSON.c)
 set(temperature_file_sources ../src/thermalMap.cpp ../src/utils/thermalFiles.cpp
@@ -24,16 +25,21 @@ target_link_libraries(p0_tests PRIVATE ${ffmpeg_libs})
 add_thermal_test(recording 40 recording.cpp ../src/utils/mediaFile.cpp ${video_sources} ${temperature_sources})
 target_link_libraries(recording_tests PRIVATE ${ffmpeg_libs})
 add_thermal_test(recording_loop 60 recording_loop.cpp
-    ../src/videoCodec.cpp ../src/videoRecorder.cpp ../src/recordingFile.cpp
+    ${codec_sources} ../src/videoRecorder.cpp ../src/recordingFile.cpp
     ../src/utils/recordingTimeline.cpp ../src/utils/mediaFile.cpp ${temperature_sources})
 target_link_libraries(recording_loop_tests PRIVATE ${ffmpeg_libs})
 add_thermal_test(preview_tone 40 preview_tone.cpp ../src/utils/mediaFile.cpp ${video_sources} ${temperature_sources})
 target_link_libraries(preview_tone_tests PRIVATE ${ffmpeg_libs})
-add_thermal_test(chroma 25 chroma.cpp ../src/videoCodec.cpp)
+add_thermal_test(chroma 25 chroma.cpp ${codec_sources})
 target_compile_definitions(chroma_tests PRIVATE TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 target_link_libraries(chroma_tests PRIVATE ${ffmpeg_libs})
-add_thermal_test(camera_http 35 cameraHttp.cpp ../src/cameraUtils.cpp ${temperature_file_sources}
-    ../src/cameraWorker.cpp ${temperature_sources})
+add_thermal_test(preview_quality 60 preview_quality.cpp ${codec_sources})
+target_link_libraries(preview_quality_tests PRIVATE ${ffmpeg_libs})
+add_thermal_test(thermal_sr 120 thermal_sr.cpp ../src/thermalSR.cpp ../src/thermalMap.cpp)
+add_thermal_test(camera_http 65 cameraHttp.cpp ../src/cameraUtils.cpp ${temperature_file_sources}
+    ../src/cameraWorker.cpp ${temperature_sources} ../src/captureSR.cpp ../src/thermalSR.cpp
+    ../src/utils/srPhoto.cpp ../src/utils/recordingTimeline.cpp)
+target_link_libraries(camera_http_tests PRIVATE ${ffmpeg_libs})
 target_compile_definitions(camera_http_tests PRIVATE TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_thermal_test(camera 25 cameraWorker.cpp ../src/cameraWorker.cpp ${temperature_sources})
 add_thermal_test(gallery 90 gallery.cpp ../src/utils/filenameAllocator.cpp ../src/utils/mediaFile.cpp)
@@ -68,7 +74,7 @@ if(LITHERMAL_UI_TESTS)
         target_link_libraries(${name}_tests PRIVATE lvgl rlottie ${ffmpeg_libs})
     endfunction()
 
-    set(gallery_sources ../src/videoCodec.cpp ../src/utils/recordingTimeline.cpp ${temperature_file_sources}
+    set(gallery_sources ${codec_sources} ../src/utils/recordingTimeline.cpp ../src/utils/srPhoto.cpp ${temperature_file_sources}
         ../src/ui/thermalPanel.cpp ../src/ui/menu/thermalReview.cpp
         ../src/imgs/clapperboard.c ../src/fonts/ui_font_ali24.c)
     add_ui_test(thermal_panel thermal_panel.cpp ../src/ui/thermalPanel.cpp

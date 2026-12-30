@@ -2,6 +2,7 @@
 #include "thermalReview.h"
 #include "utils/thermalFiles.h"
 #include "utils/recordingTimeline.h"
+#include "utils/srPhoto.h"
 #include <cerrno>
 #include <condition_variable>
 #include <system_error>
@@ -11,6 +12,12 @@ extern "C" const lv_img_dsc_t clapperboard;
 namespace
 {
 static_assert(sizeof(lv_color_t) == 4, "Gallery frames are BGRA");
+struct SrPixels
+{
+    // std::make_shared on legacy ARM does not support over-aligned objects.
+    uint8_t data[PreviewBytes + AV_INPUT_BUFFER_PADDING_SIZE + 31];
+    uint8_t *buffer() { return reinterpret_cast<uint8_t *>((uintptr_t(data) + 31) & ~uintptr_t(31)); }
+};
 struct GalleryFrame
 {
     int id;
@@ -18,6 +25,7 @@ struct GalleryFrame
     GalleryCapture capture;
     timeline::Playback playback;
     thermal::PhotoPtr photo;
+    std::shared_ptr<SrPixels> sr;
     bool referenceChanged, mediaChanged;
     alignas(32) uint8_t pixels[PreviewBytes + AV_INPUT_BUFFER_PADDING_SIZE];
 };
@@ -110,6 +118,20 @@ class GalleryDecoder
             frame.photo = thermal::readPhoto(GALLERY_PATH, frame.capture);
             frame.referenceChanged = job.reference &&
                                      !thermal::matchesMap(GALLERY_PATH, job.reference->source, job.reference->data);
+            if (frame.photo && !cancel && frame.capture.files[GalleryCapture::SuperPhoto].st_mode)
+            {
+                // Missing or mismatched renderings must not prevent RAW review.
+                try
+                {
+                    auto sr = std::make_shared<SrPixels>();
+                    const int fd = verifiedSuperPhoto(GALLERY_PATH, frame.capture);
+                    if (openMedia(codec, fd) && codec.readFrame() && !cancel &&
+                        codec.convert(sr->buffer(), PreviewBytes + AV_INPUT_BUFFER_PADDING_SIZE))
+                        frame.sr = std::move(sr);
+                }
+                catch (const std::bad_alloc &) {}
+                codec.closeInput();
+            }
         }
     }
 
@@ -128,6 +150,7 @@ class GalleryDecoder
             cancel = false;
             lock.unlock();
             frame.photo.reset();
+            frame.sr.reset();
             if (job.id < 0)
             {
                 log.close();
@@ -188,6 +211,7 @@ public:
         }
         worker.join();
         frame.photo.reset();
+        frame.sr.reset();
         request.reference.reset();
     }
 };
@@ -202,6 +226,9 @@ int pendingDelete = -1;
 bool deleteFailed = false;
 uint32_t deleteFailedAt;
 lv_obj_t *fullscreen = nullptr;
+lv_obj_t *srHint = nullptr;
+std::shared_ptr<SrPixels> srImage;
+bool showingSr = false;
 lv_obj_t *frameTemperatures = nullptr;
 lv_obj_t *deleteButton = nullptr;
 bool dirty[5];
@@ -296,6 +323,9 @@ static void full_screen_hide()
     if (fullscreen)
         lv_obj_del(fullscreen);
     fullscreen = nullptr;
+    srHint = nullptr;
+    srImage.reset();
+    showingSr = false;
     frameTemperatures = nullptr;
     current_state = GALLERY_STATE_LIST;
 }
@@ -358,7 +388,20 @@ static void updateGalleryFrame(lv_timer_t *)
                 lv_obj_center(fullscreen);
                 lv_obj_fade_in(fullscreen, 300, 0);
                 if (!frame->video)
+                {
                     review.present(fullscreen, frame->capture, frame->photo, frame->referenceChanged);
+                    if (frame->sr)
+                    {
+                        srImage = frame->sr;
+                        srHint = lv_label_create(fullscreen);
+                        lv_label_set_text(srHint, "TURN: SHOW SR");
+                        lv_obj_set_style_bg_color(srHint, lv_color_hex(0x0b1721), 0);
+                        lv_obj_set_style_bg_opa(srHint, LV_OPA_80, 0);
+                        lv_obj_set_style_pad_all(srHint, 3, 0);
+                        lv_obj_set_style_text_color(srHint, lv_color_hex(0xffcc71), 0);
+                        lv_obj_align(srHint, LV_ALIGN_TOP_LEFT, 5, 5);
+                    }
+                }
             }
             lv_obj_invalidate(fullscreen);
             playing = frame->video;
@@ -800,6 +843,15 @@ void menu_gallery_loop(bool back)
     case GALLERY_STATE_FULLSCREEN:
         if (fullscreen && !playing && review.input(GALLERY_PATH, direction, enter, back, menu))
             return;
+        if (direction && !enter && !menu && !back && srImage && srHint && fullscreen)
+        {
+            showingSr = !showingSr;
+            void *pixels = showingSr ? static_cast<void *>(srImage->buffer()) : canvas_fullscreen_buffer;
+            lv_canvas_set_buffer(fullscreen, pixels, PreviewWidth, PreviewHeight, LV_IMG_CF_TRUE_COLOR);
+            lv_label_set_text(srHint, showingSr ? "SR / TURN: JPEG" : "TURN: SHOW SR");
+            lv_obj_invalidate(fullscreen);
+            return;
+        }
         if (menu && !back)
         {
             camera_notice(playing ? "NO RAW DATA" : "IMAGE LOADING");

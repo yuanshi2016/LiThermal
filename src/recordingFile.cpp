@@ -94,6 +94,7 @@ bool RecordingFile::open(const CaptureTarget &base, EncodedFrame first, const ti
             videoName = target.leaf(".mjpeg");
             coverName = target.leaf(".jpeg");
             rawName = target.leaf(".raw");
+            srName = target.leaf(SuperPhotoSuffix);
             if (!timelineEnabled)
                 timelineName = target.leaf(RecordingTimelineSuffix);
         }
@@ -170,7 +171,7 @@ bool RecordingFile::companionsAbsent() const
         return fstatat(target.directoryFd(), name.c_str(), &info, AT_SYMLINK_NOFOLLOW) < 0 &&
                errno == ENOENT;
     };
-    return absent(rawName) && (timelineEnabled || absent(timelineName));
+    return absent(rawName) && absent(srName) && (timelineEnabled || absent(timelineName));
 }
 
 bool RecordingFile::canAppend(int size)

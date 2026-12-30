@@ -1,7 +1,9 @@
 // Exercise the real HTTP clients and all three worker threads on loopback only.
 #include "cameraConfig.h"
 #include "cameraWorker.h"
+#include "utils/srPhoto.h"
 #include "utils/thermalFiles.h"
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -323,6 +325,106 @@ static std::string readFile(const char *path)
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
+static void burstCapture()
+{
+    const auto jpeg = readFile(TEST_FIXTURES "/yuv420.jpg");
+    std::string raw[4];
+    static_assert(sizeof(float) == 4, "IEEE binary32 required");
+    for (int frame = 0; frame < 4; ++frame)
+    {
+        raw[frame].resize(thermal::RawBytes);
+        for (int i = 0; i < thermal::Width * thermal::Height; ++i)
+        {
+            const double x = i % thermal::Width + (frame & 1) * .5;
+            const double y = i / thermal::Width + (frame >> 1) * .5;
+            const float point = 31 + 2 * std::sin(.36 * x) + 1.3 * std::cos(.47 * y) +
+                                std::sin(.27 * x + .14 * y) + std::cos(.13 * x - .19 * y);
+            uint32_t bits;
+            std::memcpy(&bits, &point, sizeof(bits));
+            for (int b = 0; b < 4; ++b)
+                raw[frame][4 * i + b] = char(bits >> (8 * b));
+        }
+    }
+    enum Scenario { Good, Repeated, Cancel, Timeout, Replaced, Occupied };
+    for (Scenario scenario : {Good, Repeated, Cancel, Timeout, Replaced, Occupied})
+    {
+        std::atomic<bool> active{true};
+        PhotoBurst burst{active};
+        std::thread client([&] {
+            CameraUtils camera;
+            camera.initHTTPClient();
+            StorageError error = StorageError::IO;
+            assert(camera.readJpegWithExtra("CAP00012", &error, &burst));
+            assert(error == StorageError::None);
+        });
+        int stalled = -1;
+        uint64_t stopped = 0;
+        for (int frame = 0; frame < 4; ++frame)
+        {
+            const int peer = acceptRequest("jpegPicWithAppendData");
+            if (frame == 1)
+            {
+                assert(readFile("CAP00012.jpeg") == jpeg && readFile("CAP00012.raw") == raw[0]);
+                if (scenario == Cancel || scenario == Timeout)
+                {
+                    stopped = monotonicMs();
+                    stalled = peer;
+                    if (scenario == Cancel)
+                        active = false;
+                    break;
+                }
+                if (scenario == Replaced)
+                {
+                    std::ofstream("replacement", std::ios::binary) << raw[1];
+                    assert(rename("replacement", "CAP00012.raw") == 0);
+                }
+                if (scenario == Occupied)
+                    assert(symlink("CAP00012.raw", "CAP00012.sr.jpg") == 0);
+            }
+            std::string body;
+            for (const auto &part : {std::string("{}"), jpeg, raw[scenario == Repeated ? 0 : frame]})
+                body += "--Burst\r\nContent-Length: " + std::to_string(part.size()) + "\r\n\r\n" + part + "\r\n";
+            body += "--Burst--\r\n";
+            assert(transmit(peer, "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary=Burst\r\n"
+                                  "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body));
+            close(peer);
+        }
+        client.join();
+        if (stalled >= 0)
+        {
+            assert(monotonicMs() - stopped < (scenario == Cancel ? 450 : 950));
+            close(stalled);
+        }
+        assert(readFile("CAP00012.jpeg") == jpeg);
+        assert(readFile("CAP00012.raw") == raw[scenario == Replaced ? 1 : 0]);
+        if (scenario == Good)
+        {
+            assert(burst.result == PhotoDetail::Enhanced);
+            GalleryCapture source;
+            int fd = openGalleryMedia(".", 12, true, source);
+            assert(fd >= 0 && close(fd) == 0);
+            fd = verifiedSuperPhoto(".", source);
+            assert(fd >= 0 && close(fd) == 0);
+            assert(unlink("CAP00012.sr.jpg") == 0);
+        }
+        else if (scenario == Occupied)
+        {
+            assert(burst.result == PhotoDetail::WriteFailed);
+            struct stat file{};
+            assert(lstat("CAP00012.sr.jpg", &file) == 0 && S_ISLNK(file.st_mode));
+            assert(unlink("CAP00012.sr.jpg") == 0);
+        }
+        else
+        {
+            assert(burst.result == (scenario == Repeated ? PhotoDetail::NoShift :
+                                    scenario == Replaced ? PhotoDetail::WriteFailed : PhotoDetail::Unavailable));
+            assert(access("CAP00012.sr.jpg", F_OK) != 0);
+        }
+        assert(unlink("CAP00012.raw") == 0 && unlink("CAP00012.jpeg") == 0);
+    }
+    puts("PASS RAW burst, repeated frames, cancellation, timeout, source replacement and occupied output");
+}
+
 static void syntheticCapture()
 {
     const std::string jpeg = readFile(TEST_FIXTURES "/yuv420.jpg");
@@ -471,6 +573,7 @@ int main()
     tooLarge("HTTP/1.1 200 OK\r\n\r\n" + std::string(65537, 'x'));
     puts("PASS oversized headers, fixed, chunked and close-delimited bodies rejected");
     syntheticCapture();
+    burstCapture();
     drainPhoto(true);
     drainPhoto(false);
     puts("PASS shutdown preserves a delayed RAW photo and bounds a stalled download");

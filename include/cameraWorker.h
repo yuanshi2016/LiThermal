@@ -27,6 +27,7 @@ struct CameraEvents
     bool settingsFailed = false;
     bool calibrationFailed = false;
     StorageError photoError = StorageError::None;
+    PhotoDetail detail = PhotoDetail::Off;
     // These are snapshots, not one-shot events. Sequence zero means no
     // recording sample has completed since the consumer or session changed.
     CameraControlState control = CameraControlState::Idle;
@@ -43,7 +44,7 @@ public:
     bool stop();
     void requestCalibration();
     void requestSettingsSave(const settingsStorage_t &settings);
-    bool capture(const CaptureTarget &base, std::vector<uint8_t> pixels);
+    bool capture(const CaptureTarget &base, std::vector<uint8_t> pixels, bool enhanced = false);
     bool capturePending();
     TemperatureSample update(uint32_t session, bool live, const settingsStorage_t &settings,
                              CameraEvents &events, bool recordTemperature = false);
@@ -55,6 +56,8 @@ private:
     bool running = false;
     // Only the owning worker starts another request after cancellation.
     std::atomic<bool> sampleActive{false}, controlActive{false}, rawActive{false};
+    std::atomic<bool> burstActive{false};
+    bool captureEnhanced = false;
     uint32_t session = 0;
     CameraEvents pending{};
 
@@ -86,6 +89,7 @@ private:
     };
     Option palette, center, cursors, noise, detail;
     bool calibrate = false;
+    bool calibrating = false;
     CameraControlState controlState() const;
     void control();
 

@@ -130,18 +130,84 @@ static void restoredPowerLimits()
     puts("PASS primary preserves opt-in, both recovery paths restore warning only");
 }
 
+static bool localEffectsOff(const settingsStorage_t &s)
+{
+    return !s.previewScale && !s.previewSpatial && !s.previewTemporal && !s.previewSharpness &&
+           !s.previewLocalContrast && !s.previewSR && !s.photoSR;
+}
+
+static void qualityMigration(const std::string &legacy)
+{
+    // Values and checksums were generated independently of the application encoder.
+    const uint32_t v3[] = {0x5354494c, 3, 68, 3, 45, 42, 2, 65, 50, 70, 1, 0, 1, 60, 0, 1,
+                           30, 120, 3750, 3400, 0x509fdb62};
+    const auto previous = legacy + std::string(reinterpret_cast<const char *>(v3), sizeof(v3));
+    assert(previous.size() == 140);
+    put(current, previous);
+    settings_load();
+    auto &s = globalSettings;
+    assert(settings_source() == SettingsSource::Legacy && localEffectsOff(s));
+    assert(s.noiseMode == 3 && s.recordTemperature && s.imageContrast == 70 &&
+           s.dimSeconds == 30 && s.offSeconds == 120 && s.warnMv == 3750 && s.shutdownMv == 3400);
+    assert(bytes(current) == previous);
+    s.previewScale = 2;
+    s.previewSpatial = 1;
+    s.previewTemporal = 2;
+    s.previewSharpness = s.previewLocalContrast = 3;
+    s.previewSR = s.photoSR = 1;
+    const auto chosen = s;
+    assert(settings_write(s));
+    uint32_t v4[] = {0x5354494c, 4, 96, 3, 45, 42, 2, 65, 50, 70, 1, 0, 1, 60, 0, 1,
+                     30, 120, 3750, 3400, 2, 1, 2, 3, 3, 1, 1, 0x7dedec55};
+    const auto expected = legacy + std::string(reinterpret_cast<const char *>(v4), sizeof(v4));
+    assert(expected.size() == 168 && bytes(current) == expected);
+    settings_load();
+    assert(settings_source() == SettingsSource::Loaded && !memcmp(&s, &chosen, sizeof(s)));
+    assert(profile_start(false) && profile_finish() && bytes(profileName) == expected);
+    const auto invalid = [&](uint32_t settingsStorage_t::*member, uint32_t value) {
+        auto bad = s;
+        bad.*member = value;
+        assert(!settings_valid(bad) && !settings_write(bad) && bytes(current) == expected);
+    };
+    invalid(&settingsStorage_t::previewScale, 3);
+    invalid(&settingsStorage_t::previewSpatial, 4);
+    invalid(&settingsStorage_t::previewTemporal, 4);
+    invalid(&settingsStorage_t::previewSharpness, 4);
+    invalid(&settingsStorage_t::previewLocalContrast, 4);
+    invalid(&settingsStorage_t::previewSR, 2);
+    invalid(&settingsStorage_t::photoSR, 2);
+    // Correct CRC but out-of-range photo mode. Recover the v3 values, except the cutoff.
+    v4[26] = 2;
+    v4[27] = 0x6f5843bb;
+    put(current, legacy + std::string(reinterpret_cast<const char *>(v4), sizeof(v4)));
+    settings_load();
+    assert(settings_source() == SettingsSource::Recovered && localEffectsOff(s));
+    assert(s.warnMv == 3750 && !s.shutdownMv && s.imageContrast == 70);
+    assert(profile_start(true) && profile_finish());
+    auto restored = chosen;
+    restored.shutdownMv = 0;
+    assert(!memcmp(&s, &restored, sizeof(s)));
+    put(profileName, previous);
+    assert(profile_start(true) && profile_finish());
+    assert(localEffectsOff(s) && !s.shutdownMv && s.warnMv == 3750);
+    assert(unlink(current) == 0 && unlink(backup) == 0 && unlink(profileName) == 0);
+    puts("PASS v3 migration, v4 quality fields, bounds, backup and manual profile compatibility");
+}
+
 int main()
 {
     char folder[] = "/tmp/lithermal-settings-XXXXXX";
     assert(mkdtemp(folder) && chdir(folder) == 0);
     settings_load();
     assert(settings_source() == SettingsSource::New && settings_valid(globalSettings));
+    assert(localEffectsOff(globalSettings));
     assert(globalSettings.brightness == 170 && globalSettings.enableCenterValueDisplay);
     uint32_t old[14] = {0x80000001, 222, 14, 1, 3, 1, 6, 1, 0, 1, 0, 1, 0, 0x1715600D};
     std::string legacy(reinterpret_cast<const char *>(old), sizeof(old));
     put(current, legacy);
     settings_load();
     assert(settings_source() == SettingsSource::Legacy);
+    assert(localEffectsOff(globalSettings));
     assert(globalSettings.brightness == 222 && globalSettings.graphRefreshInterval == 6);
     assert(bytes(current) == legacy && settings_write(globalSettings));
     const auto published = bytes(current);
@@ -166,6 +232,7 @@ int main()
     put(current, prior);
     settings_load();
     assert(settings_source() == SettingsSource::Legacy && globalSettings.brightness == 222);
+    assert(localEffectsOff(globalSettings));
     assert(globalSettings.highLimitC == 70 && globalSettings.lowLimitC == 0);
     assert(settings_write(globalSettings) && bytes(current) == published);
     auto oldAdvanced = legacy;
@@ -174,6 +241,7 @@ int main()
     put(current, oldAdvanced);
     settings_load();
     assert(settings_source() == SettingsSource::Legacy && globalSettings.noiseSpatial == 45);
+    assert(localEffectsOff(globalSettings));
     assert(globalSettings.recordTemperature && !globalSettings.dimSeconds && !globalSettings.shutdownMv);
     put(current, published);
     settings_load();
@@ -301,6 +369,7 @@ int main()
     puts("PASS opt-in energy defaults, protected manual profile and asynchronous restore");
     latePrimary();
     restoredPowerLimits();
+    qualityMigration(legacy);
     put(current, "broken");
     settings_load();
     assert(settings_source() == SettingsSource::Damaged && globalSettings.brightness == 170);

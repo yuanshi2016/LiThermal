@@ -224,7 +224,7 @@ StorageError CaptureTarget::prepare(uint64_t required, StorageInfo *space)
     if (!folder && !pin(openStorageDirectory(parentName(base).c_str())))
         return storageError(errno);
     if (!current() || !absent(".jpeg") || !absent(".mjpeg") || !absent(".raw") ||
-        !absent(RecordingTimelineSuffix))
+        !absent(RecordingTimelineSuffix) || !absent(SuperPhotoSuffix))
         return StorageError::Changed;
     const auto info = storageInfo(directoryFd());
     if (space)
@@ -457,7 +457,7 @@ bool writeMediaPart(int dir, const std::string &name, const void *data, size_t s
 }
 
 static StorageError savePhoto(CaptureTarget target, const void *jpeg, size_t size, const std::string *raw,
-                              const char *extension)
+                              const char *extension, PhotoReceipt *receipt = nullptr)
 {
     if (!jpeg || !size || (raw && (raw->empty() || raw->size() > UINT64_MAX - size)))
         return StorageError::IO;
@@ -472,11 +472,15 @@ static StorageError savePhoto(CaptureTarget target, const void *jpeg, size_t siz
         return error;
     if (target.current() && writeMediaPart(dir, jpegName, jpeg, size, jpegId, error) &&
         syncStorage(dir, error, true) && target.current() &&
-        target.absent(".mjpeg") && target.absent(RecordingTimelineSuffix) &&
+        target.absent(".mjpeg") && target.absent(RecordingTimelineSuffix) && target.absent(SuperPhotoSuffix) &&
         (raw ? rawId.verify(dir, rawName, raw->data(), raw->size()) :
                                         target.absent(".raw")) &&
         jpegId.verify(dir, jpegName, jpeg, size) && target.current())
+    {
+        if (receipt)
+            *receipt = {std::move(target), rawId, jpegId};
         return StorageError::None;
+    }
 
     jpegId.rollback(dir, jpegName, jpeg, size);
     if (raw)
@@ -498,10 +502,36 @@ bool writePhoto(const CaptureTarget &target, const void *jpeg, size_t size, Stor
 }
 
 bool writeCapturePair(const CaptureTarget &target, const std::string &raw, const std::string &jpeg,
-                      StorageError *error)
+                      StorageError *error, PhotoReceipt *receipt)
 {
-    const auto result = savePhoto(target, jpeg.data(), jpeg.size(), &raw, ".jpeg");
+    if (receipt)
+        *receipt = {};
+    const auto result = savePhoto(target, jpeg.data(), jpeg.size(), &raw, ".jpeg", receipt);
     if (error)
         *error = result;
     return result == StorageError::None;
+}
+
+bool appendSuperPhoto(const PhotoReceipt &photo, const void *data, size_t size)
+{
+    const auto &target = photo.target;
+    const int dir = target.directoryFd();
+    const auto raw = target.leaf(".raw"), cover = target.leaf(".jpeg"), name = target.leaf(SuperPhotoSuffix);
+    const auto unchanged = [&] {
+        return target.current() && photo.raw.matches(dir, raw) && photo.jpeg.matches(dir, cover) &&
+               target.absent(".mjpeg") && target.absent(RecordingTimelineSuffix);
+    };
+    const auto space = storageInfo(dir);
+    if (space.error != StorageError::None || size > space.availableBytes - StorageReserveBytes ||
+        !unchanged())
+        return false;
+    StorageError error = StorageError::None;
+    MediaIdentity derived;
+    if (!writeMediaPart(dir, name, data, size, derived, error))
+        return false;
+    if (syncStorage(dir, error, true) && derived.verify(dir, name, data, size) && unchanged())
+        return true;
+    // The first frame was already committed. Only undo the optional rendering.
+    derived.rollback(dir, name, data, size);
+    return false;
 }

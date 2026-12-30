@@ -63,6 +63,13 @@ struct TemperatureSample
 uint64_t monotonicMs();
 TemperatureSample parseTemperature(const std::string &json);
 
+enum class PhotoDetail { Off, Enhanced, LowDetail, NoShift, Motion, Invalid, Unavailable, WriteFailed };
+struct PhotoBurst
+{
+    const std::atomic<bool> &active;
+    PhotoDetail result = PhotoDetail::Unavailable;
+};
+
 class CameraUtils
 {
 public:
@@ -79,13 +86,16 @@ public:
     bool setColorPalette(int palette);
     bool setDigitalNoiceReduce(int mode, int frameLevel, int interFrameLevel);
     bool setDigitalDetailEnhancement(bool en, int level);
-    bool readJpegWithExtra(const CaptureTarget &base, StorageError *error = nullptr);
+    bool readJpegWithExtra(const CaptureTarget &base, StorageError *error = nullptr, PhotoBurst *burst = nullptr);
     bool setCenterMeasure(bool en);
     bool calibrateManually();
     bool set4117Cursor(bool min, bool max);
 
 private:
     class HttpClient;
+    bool getPhoto(std::string (&parts)[3], uint32_t timeout, const std::atomic<bool> *enabled);
+    PhotoDetail enhance(const PhotoReceipt &receipt, const std::string (&parts)[3],
+                        const std::atomic<bool> &enabled, uint64_t started);
     const std::atomic<bool> *active = nullptr;
     std::shared_ptr<HttpClient> cli;
 };

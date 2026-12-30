@@ -51,13 +51,13 @@ static std::string makeInput()
     return jpeg;
 }
 
-static Pixels original()
+static Pixels original(PreviewQuality quality = {})
 {
     std::atomic<bool> stop{false};
     VideoCodec decoder(stop);
     Pixels frame(PreviewBytes + AV_INPUT_BUFFER_PADDING_SIZE);
     assert(decoder.open("tone.mjpeg") && decoder.readFrame());
-    assert(decoder.convert(frame.data(), frame.size()));
+    assert(decoder.convert(frame.data(), frame.size(), quality.pack()));
     frame.resize(PreviewBytes);
     return frame;
 }
@@ -107,6 +107,10 @@ int main()
     assert(mkdtemp(temp) && chdir(temp) == 0);
     const auto jpeg = makeInput();
     const auto raw = original();
+    const PreviewQuality quality{2,3,2,2,3,1};
+    const auto enhanced = original(quality);
+    assert(enhanced != raw);
+    videoPlayer.setStatsEnabled(true);
     videoPlayer.start("tone.mjpeg");
     const auto *front = waitFrame(raw);
     videoPlayer.setPreviewTone(50, 0);
@@ -132,6 +136,18 @@ int main()
     waitFrame(dark);
     assert(videoPlayer.startRecording("clip"));
     waitFor([] { return videoPlayer.poll().recording == RecordState::Recording; });
+    const auto *displayed = waitFrame(dark);
+    videoPlayer.setPreviewTone(50, 50);
+    videoPlayer.setPreviewQuality(quality);
+    assert(matches(displayed, dark));
+    waitFrame(enhanced);
+    const auto stats = videoPlayer.stats();
+    assert(stats.srSkipped && !stats.srRejected && !stats.srMerged);
+    videoPlayer.setPreviewVisible(false);
+    videoPlayer.setPreviewQuality({});
+    assert(!videoPlayer.poll().newFrame);
+    videoPlayer.setPreviewVisible(true);
+    waitFrame(raw);
     videoPlayer.setPreviewTone(75, 100);
     waitFrame(bright);
     waitFrame(bright);
@@ -142,7 +158,7 @@ int main()
     assert(clip.size() >= 2 * jpeg.size() && clip.size() % jpeg.size() == 0);
     for (size_t i = 0; i < clip.size(); i += jpeg.size())
         assert(clip.compare(i, jpeg.size(), jpeg) == 0);
-    puts("PASS hidden tone changes, unchanged cover and every recorded MJPEG packet");
+    puts("PASS quality changes, SR counters, unchanged cover and every recorded MJPEG packet");
 
     std::atomic<bool> done{false};
     std::thread adjust([&] {

@@ -19,7 +19,9 @@ constexpr unsigned Rows = 6;
 enum Field
 {
     Home, View, Module, Alerts, Timeline,
-    Light, Contrast, Noise, Spatial, Temporal, Detail, Strength,
+    Light, Contrast, Quality, LiveSR, PhotoSR, Compare,
+    Scale, LocalSpatial, LocalTemporal, Sharpness, LocalContrast,
+    Noise, Spatial, Temporal, Detail, Strength,
     Hot, Upper, Cold, Lower, Peak, Reset,
     Power, Service, Dim, Blank, Warn, Shutdown,
     Metrics, Collect, Export, Backup, Restore, Version
@@ -31,7 +33,7 @@ struct Item
     const char *tip;
 };
 const Item home[] = {
-    {View, "预览调节", "仅调整本机画面，原视频保持不变"},
+    {View, "预览调节", "本机画质、超分与原图对比"},
     {Module, "模组图像", "降噪和细节增强会改变模组输出"},
     {Alerts, "测温提醒", "设置上下限，查看本次连接的峰值"},
     {Timeline, "录像温度记录", "下次录像开始时生效，另存 CSV"},
@@ -40,7 +42,19 @@ const Item home[] = {
 };
 const Item view[] = {
     {Light, "画面亮度", "旋转预览效果，默认 50"},
-    {Contrast, "对比度", "旋转预览效果，默认 50"}
+    {Contrast, "对比度", "旋转预览效果，默认 50"},
+    {Quality, "本机画质", "调整缩放、降噪、锐化与局部对比度"},
+    {LiveSR, "实时超分", "仅对小于屏幕的输入尝试多帧合成"},
+    {PhotoSR, "拍照超分", "静止目标优先，合成失败保留原片"},
+    {Compare, "原图对比", "旋转切换模组原图与当前画质"}
+};
+const Item quality[] = {
+    {Scale, "缩放算法", "输入与屏幕等大时无需缩放"},
+    {LocalSpatial, "空间降噪", "减少单帧噪点，过高会模糊细节"},
+    {LocalTemporal, "时域降噪", "结合相邻帧，运动时减弱降噪"},
+    {Sharpness, "锐化强度", "增强边缘，过高可能放大噪点"},
+    {LocalContrast, "局部对比度", "突出附近的明暗变化，不改变测温"},
+    {Compare, "原图对比", "旋转切换模组原图与当前画质"}
 };
 const Item module[] = {
     {Noise, "数字降噪", "保持表示不下发，保留模组当前设置"},
@@ -111,6 +125,7 @@ Page page()
     switch (panel.page)
     {
     case View: return pageOf("预览调节", view);
+    case Quality: return pageOf("本机画质", quality);
     case Module: return pageOf("模组图像", module);
     case Alerts: return pageOf("测温提醒", alerts);
     case Power: return pageOf("节能与电池", power);
@@ -139,6 +154,10 @@ struct Binding
 
 Binding bind(Field field)
 {
+    static const char *const scale[] = {"原始", "双三次", "边缘自适应"};
+    static const char *const level[] = {"关闭", "低", "中", "高"};
+    static const char *const live[] = {"关闭", "自动"};
+    static const char *const photo[] = {"关闭", "四帧"};
     static const char *const noise[] = {"保持", "关闭", "普通", "高级"};
     static const char *const detail[] = {"保持", "关闭", "开启"};
     auto &s = globalSettings;
@@ -147,6 +166,13 @@ Binding bind(Field field)
     case Timeline: return {&s.recordTemperature};
     case Light: return {&s.imageBrightness, nullptr, 0, 100};
     case Contrast: return {&s.imageContrast, nullptr, 0, 100};
+    case Scale: return {&s.previewScale, nullptr, 0, 2, scale};
+    case LocalSpatial: return {&s.previewSpatial, nullptr, 0, 3, level};
+    case LocalTemporal: return {&s.previewTemporal, nullptr, 0, 3, level};
+    case Sharpness: return {&s.previewSharpness, nullptr, 0, 3, level};
+    case LocalContrast: return {&s.previewLocalContrast, nullptr, 0, 3, level};
+    case LiveSR: return {&s.previewSR, nullptr, 0, 1, live};
+    case PhotoSR: return {&s.photoSR, nullptr, 0, 1, photo};
     case Noise: return {&s.noiseMode, nullptr, 0, 3, noise};
     case Spatial: return {&s.noiseSpatial, nullptr, 0, 100};
     case Temporal: return {&s.noiseTemporal, nullptr, 0, 100};
@@ -202,6 +228,8 @@ const char *describe(Field f, bool draft, char (&value)[32])
     if (!b.editable())
         return f == Reset ? "执行" : ">";
     const int n = draft ? panel.draft : b.read();
+    if (f == PhotoSR && n && globalSettings.preserveUI)
+        return "四帧 (暂停)";
     if (f == Dim || f == Blank || f == Warn || f == Shutdown)
     {
         if (!n)
@@ -252,7 +280,16 @@ void visible(lv_obj_t *obj, bool show)
         lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
 }
 
-bool tuning() { return panel.editing && panel.page == View; }
+bool tuning()
+{
+    return panel.editing && (panel.page == Quality ||
+                             (panel.page == View && view[panel.cursor].field != PhotoSR));
+}
+
+bool bypass()
+{
+    return tuning() && page().items[panel.cursor].field == Compare && panel.draft == 0;
+}
 
 void render()
 {
@@ -263,7 +300,14 @@ void render()
     char text[96];
     if (tuning())
     {
-        snprintf(text, sizeof(text), "%s   %d     按下确认    F2 撤销", choice.title, panel.draft);
+        if (choice.field == Compare)
+            snprintf(text, sizeof(text), "%s    旋转切换    F2 返回", bypass() ? "模组原图" : "当前画质");
+        else
+        {
+            char value[32];
+            snprintf(text, sizeof(text), "%s  %s   按下确认  F2 撤销", choice.title,
+                     describe(choice.field, true, value));
+        }
         lv_label_set_text(panel.status, text);
         return;
     }
@@ -317,7 +361,8 @@ void render()
         lv_label_set_text(panel.keys, "F2 返回      F3 退出");
         return;
     }
-    lv_label_set_text(panel.tip, choice.tip);
+    lv_label_set_text(panel.tip, choice.field == PhotoSR && globalSettings.preserveUI ?
+                      "需关闭照片保留UI才能拍照超分" : choice.tip);
     lv_label_set_text(panel.keys, panel.editing ? "按下确认     F2 撤销     F3 退出" :
                                                 "按下选择     F2 返回     F3 退出");
 }
@@ -372,20 +417,16 @@ Action input(int steps, bool enter, bool back, bool exit)
             panel.confirming = false;
             panel.editing = false;
         }
-        else if (panel.page == Metrics)
-        {
-            panel.page = Service;
-            panel.cursor = 0;
-        }
         else if (panel.editing)
             panel.editing = false;
         else if (panel.page != Home)
         {
             const auto old = panel.page;
-            panel.page = Home;
+            panel.page = old == Metrics ? Service : old == Quality ? View : Home;
+            const auto parent = page();
             panel.cursor = 0;
-            for (unsigned i = 0; i < page().count; ++i)
-                if (home[i].field == old)
+            for (unsigned i = 0; i < parent.count; ++i)
+                if (parent.items[i].field == old)
                     panel.cursor = i;
         }
         else
@@ -418,6 +459,13 @@ Action input(int steps, bool enter, bool back, bool exit)
             panel.confirming = true;
         else if (field == Export)
             action = Action::Export;
+        else if (field == Compare)
+        {
+            // Compare always starts with the module image. Never write a
+            // temporary local bypass to settings, or alter the camera itself.
+            panel.editing = !panel.editing;
+            panel.draft = 0;
+        }
         else if (panel.editing)
         {
             panel.editing = false;
@@ -452,7 +500,9 @@ Action input(int steps, bool enter, bool back, bool exit)
         int change = std::min(24, std::max(-24, steps));
         if (binding.degrees && (change > 3 || change < -3))
             change *= 5;
-        if (panel.page == Power)
+        if (field == Compare)
+            panel.draft = !panel.draft;
+        else if (panel.page == Power)
         {
             for (int i = 0; i < std::abs(change); ++i)
                 panel.draft = powerStep(field, panel.draft, change > 0);
@@ -522,12 +572,37 @@ void previewTone(const settingsStorage_t &s, unsigned &brightness, unsigned &con
 {
     brightness = s.imageBrightness;
     contrast = s.imageContrast;
-    if (tuning())
+    if (bypass())
+        brightness = contrast = 50;
+    else if (tuning())
     {
-        if (view[panel.cursor].field == Light)
+        const Field field = page().items[panel.cursor].field;
+        if (field == Light)
             brightness = panel.draft;
-        else
+        else if (field == Contrast)
             contrast = panel.draft;
     }
+}
+
+PreviewQuality previewQuality(const settingsStorage_t &s)
+{
+    if (bypass())
+        return {};
+    PreviewQuality q{s.previewScale, s.previewSpatial, s.previewTemporal, s.previewSharpness,
+                     s.previewLocalContrast, s.previewSR};
+    if (tuning())
+    {
+        switch (page().items[panel.cursor].field)
+        {
+        case Scale: q.scale = panel.draft; break;
+        case LocalSpatial: q.spatial = panel.draft; break;
+        case LocalTemporal: q.temporal = panel.draft; break;
+        case Sharpness: q.sharpness = panel.draft; break;
+        case LocalContrast: q.localContrast = panel.draft; break;
+        case LiveSR: q.superResolution = panel.draft; break;
+        default: break;
+        }
+    }
+    return q;
 }
 } // namespace device

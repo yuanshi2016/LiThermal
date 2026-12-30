@@ -36,7 +36,7 @@ private:
     CaptureTarget target;
     StorageInfo space{};
     StorageError failure = StorageError::None;
-    std::string videoName, coverName, rawName, timelineName;
+    std::string videoName, coverName, rawName, srName, timelineName;
     MediaIdentity video, cover;
     timeline::Writer log;
     bool timelineEnabled = false, timelineFailed = false;
