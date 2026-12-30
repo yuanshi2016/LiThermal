@@ -35,6 +35,11 @@
 #define SUNXIFB_PATH  "/dev/fb0"
 #endif
 
+#if defined(LV_USE_SUNXIFB_G2D_FILL) || defined(LV_USE_SUNXIFB_G2D_BLIT) \
+    || defined(LV_USE_SUNXIFB_G2D_BLEND) || defined(LV_USE_SUNXIFB_G2D_SCALE)
+#define SUNXIFB_NEEDS_ION_DRAW_BUFFER
+#endif
+
 /**********************
  *      TYPEDEFS
  **********************/
@@ -68,24 +73,82 @@ static sunxifb_stats_t stats;
 #define FBIO_GET_PHY_ADDR       0x4633
 #define FBIOGET_DMABUF          _IOR('F', 0x21, struct fb_dmabuf_export)
 
+/* Half-open bounds in LVGL coordinates. Keep one union per physical page:
+ * the previous frame's changes must reach the next back page as well. */
+struct damage {
+    uint32_t x1, y1, x2, y2;
+};
+
 struct sunxifb_info {
     char *screenfbp[2];
     uint32_t fbnum;
     uint32_t fbindex; /* Next back page, never the current scanout page. */
     volatile bool dbuf_en;
-    bool cached, pan_unknown;
+    bool cached, pan_unknown, pending;
+    struct damage dirty[2];
 #ifdef USE_SUNXIFB_G2D
 #ifdef USE_SUNXIFB_G2D_ROTATE
     g2d_blt_flags_h rotated;
     char *rotatefbp;
     uintptr_t rotatefbp_phy;
-    uint32_t rotatefbp_w;
-    uint32_t rotatefbp_h;
 #endif /* USE_SUNXIFB_G2D_ROTATE */
 #endif /* USE_SUNXIFB_G2D */
 };
 
 static struct sunxifb_info sinfo;
+
+static void damage_page(unsigned page, struct damage rect)
+{
+    struct damage *d = &sinfo.dirty[page];
+    if (!d->x2) {
+        *d = rect;
+        return;
+    }
+    if (rect.x1 < d->x1) d->x1 = rect.x1;
+    if (rect.y1 < d->y1) d->y1 = rect.y1;
+    if (rect.x2 > d->x2) d->x2 = rect.x2;
+    if (rect.y2 > d->y2) d->y2 = rect.y2;
+}
+
+static void copy_rows(unsigned page, const char *source, struct damage rect)
+{
+    const size_t x = rect.x1 * sizeof(lv_color_t);
+    const size_t bytes = (rect.x2 - rect.x1) * sizeof(lv_color_t);
+    for (uint32_t y = rect.y1; y < rect.y2; ++y)
+        memcpy(sinfo.screenfbp[page] + y * finfo.line_length + x,
+               source + y * fbp_line_length + x, bytes);
+}
+
+#ifdef USE_SUNXIFB_G2D_ROTATE
+static bool init_shadow(void)
+{
+    const size_t size = (size_t)fbp_line_length * fbp_h;
+    if (finfo.smem_start && sunxifb_g2d_init(vinfo.bits_per_pixel) && sunxifb_mem_init()) {
+        sinfo.rotatefbp = sunxifb_mem_alloc(size, "sunxifb_rotate");
+        if (sinfo.rotatefbp) {
+            sinfo.rotatefbp_phy = (uintptr_t)sunxifb_mem_get_phyaddr(sinfo.rotatefbp);
+            if (sinfo.rotatefbp_phy && sinfo.rotatefbp_phy != UINTPTR_MAX) {
+                memset(sinfo.rotatefbp, 0, size);
+                return true;
+            }
+            sinfo.rotatefbp_phy = 0;
+            sunxifb_mem_free((void **)&sinfo.rotatefbp, "sunxifb_rotate");
+        }
+    }
+    sunxifb_mem_deinit();
+    sunxifb_g2d_deinit();
+#ifdef SUNXIFB_NEEDS_ION_DRAW_BUFFER
+    /* Optional LVGL acceleration hooks also require physical buffers. */
+    return false;
+#else
+    fprintf(stderr, "G2D/ION unavailable, using CPU framebuffer copies\n");
+    sinfo.rotatefbp = calloc(1, size);
+    if (!sinfo.rotatefbp)
+        perror("Cannot allocate CPU framebuffer shadow");
+    return sinfo.rotatefbp != NULL;
+#endif
+}
+#endif
 
 static void note_failure(uint64_t *count, const char *operation)
 {
@@ -194,63 +257,35 @@ bool sunxifb_init(uint32_t rotated) {
         sinfo.screenfbp[1] = fbp + finfo.line_length * vinfo.yres;
 
         sinfo.fbindex = vinfo.yoffset == 0;
-        fbp = sinfo.screenfbp[sinfo.fbindex];
 
 #ifdef USE_SUNXIFB_G2D
-        printf("Turn on 2d hardware acceleration.\n");
-
-        if (!sunxifb_g2d_init(vinfo.bits_per_pixel) || !sunxifb_mem_init())
-            return false;
-
 #ifdef USE_SUNXIFB_G2D_ROTATE
-        printf("Turn on 2d hardware acceleration rotate.\n");
-
-        sinfo.rotatefbp = sunxifb_mem_alloc(finfo.line_length * vinfo.yres, "sunxifb_rotate");
-        if (sinfo.rotatefbp == NULL) {
-            perror("Error: cannot malloc rotate buffer");
-            return false;
-        }
-
-        fbp = sinfo.rotatefbp;
-        memset(fbp, 0, finfo.line_length * vinfo.yres);
-        sinfo.rotatefbp_phy = (uintptr_t) sunxifb_mem_get_phyaddr(
-                sinfo.rotatefbp);
-
-        if (!sinfo.rotatefbp_phy) {
-            fprintf(stderr, "Cannot map rotation buffer for G2D\n");
-            return false;
-        }
-
         switch (rotated) {
         case LV_DISP_ROT_90:
-            sinfo.rotated = G2D_ROT_270;
-            sinfo.rotatefbp_w = vinfo.yres;
-            sinfo.rotatefbp_h = vinfo.xres;
+        case LV_DISP_ROT_270:
+            sinfo.rotated = rotated == LV_DISP_ROT_90 ? G2D_ROT_270 : G2D_ROT_90;
             fbp_w = vinfo.yres;
             fbp_h = vinfo.xres;
             break;
         case LV_DISP_ROT_180:
             sinfo.rotated = G2D_ROT_180;
-            sinfo.rotatefbp_w = vinfo.xres;
-            sinfo.rotatefbp_h = vinfo.yres;
-            break;
-        case LV_DISP_ROT_270:
-            sinfo.rotated = G2D_ROT_90;
-            sinfo.rotatefbp_w = vinfo.yres;
-            sinfo.rotatefbp_h = vinfo.xres;
-            fbp_w = vinfo.yres;
-            fbp_h = vinfo.xres;
             break;
         default:
             sinfo.rotated = G2D_ROT_0;
-            sinfo.rotatefbp_w = vinfo.xres;
-            sinfo.rotatefbp_h = vinfo.yres;
             break;
         }
         /* G2D treats the source as a packed image even on a padded LCD. */
         fbp_line_length = fbp_w * sizeof(lv_color_t);
+        if (!init_shadow())
+            return false;
+        fbp = sinfo.rotatefbp;
+        sinfo.dirty[!sinfo.fbindex] = (struct damage){0, 0, fbp_w, fbp_h};
+#else
+        if (!sunxifb_g2d_init(vinfo.bits_per_pixel) || !sunxifb_mem_init())
+            return false;
 #endif /* USE_SUNXIFB_G2D_ROTATE */
 #endif /* USE_SUNXIFB_G2D */
+        sinfo.dirty[sinfo.fbindex] = (struct damage){0, 0, fbp_w, fbp_h};
     }
 #else
     memset(fbp, 0, screensize);
@@ -273,11 +308,14 @@ void sunxifb_exit(void) {
     sunxifb_g2d_deinit();
 
 #ifdef USE_SUNXIFB_G2D_ROTATE
-    if (sinfo.rotatefbp)
+    if (sinfo.rotatefbp_phy)
         sunxifb_mem_free((void **) &sinfo.rotatefbp, "sunxifb_rotate");
+    else
+        free(sinfo.rotatefbp);
 #endif /* USE_SUNXIFB_G2D_ROTATE */
     sunxifb_mem_deinit();
 #endif /* USE_SUNXIFB_G2D */
+    memset(&sinfo, 0, sizeof(sinfo));
 #endif /* USE_SUNXIFB_DOUBLE_BUFFER */
     if (fb_mapping) {
         munmap(fb_mapping, screensize);
@@ -320,17 +358,9 @@ static bool resolve_front(void)
         current.bits_per_pixel != vinfo.bits_per_pixel || current.xoffset ||
         (current.yoffset && current.yoffset != vinfo.yres))
         return false;
-#ifndef USE_SUNXIFB_G2D_ROTATE
-    const bool page_changed = current.yoffset != vinfo.yoffset;
-#endif
     vinfo.yoffset = current.yoffset;
     sinfo.fbindex = !current.yoffset;
     sinfo.pan_unknown = false;
-#ifndef USE_SUNXIFB_G2D_ROTATE
-    fbp = sinfo.screenfbp[sinfo.fbindex];
-    if (page_changed)
-        memcpy(fbp, sinfo.screenfbp[!sinfo.fbindex], finfo.line_length * vinfo.yres);
-#endif
     return true;
 }
 
@@ -354,71 +384,102 @@ static bool flip_page(unsigned page)
     return false;
 }
 
+#ifdef USE_SUNXIFB_G2D_ROTATE
+static void copy_shadow_cpu(unsigned page, struct damage rect)
+{
+    if (sinfo.rotated == G2D_ROT_0) {
+        copy_rows(page, sinfo.rotatefbp, rect);
+        return;
+    }
+    for (uint32_t y = rect.y1; y < rect.y2; ++y) {
+        const lv_color_t *row = (const lv_color_t *)(sinfo.rotatefbp + y * fbp_line_length);
+        for (uint32_t x = rect.x1; x < rect.x2; ++x) {
+            uint32_t dx, dy;
+            if (sinfo.rotated == G2D_ROT_90) {
+                dx = fbp_h - 1 - y;
+                dy = x;
+            } else if (sinfo.rotated == G2D_ROT_270) {
+                dx = y;
+                dy = fbp_w - 1 - x;
+            } else {
+                dx = fbp_w - 1 - x;
+                dy = fbp_h - 1 - y;
+            }
+            lv_color_t *out = (lv_color_t *)(sinfo.screenfbp[page] + dy * finfo.line_length);
+            out[dx] = row[x];
+        }
+    }
+}
+
+static bool copy_shadow(unsigned page)
+{
+    struct damage rect = sinfo.dirty[page];
+    if (sinfo.rotatefbp_phy) {
+        /* Keep the vendor cache maintenance on complete allocations. Only
+         * the DMA clip changes. Keep a single submission per LVGL frame. */
+        if (!sync_page(page))
+            return false;
+        sunxifb_mem_flush_cache(sinfo.rotatefbp, (size_t)fbp_line_length * fbp_h);
+        /* Expand tiny clips beyond the G2D minimum output width. Only use
+         * identity clips on aligned surfaces; rotated copies stay full. */
+        if (sinfo.rotated == G2D_ROT_0 && !(fbp_w % 8) && !(fbp_h % 2)) {
+            rect.x1 &= ~7u;
+            rect.x2 = (rect.x2 + 7) & ~7u;
+            rect.y1 &= ~1u;
+            rect.y2 = (rect.y2 + 1) & ~1u;
+        } else {
+            rect = (struct damage){0, 0, fbp_w, fbp_h};
+        }
+        const uint32_t width = rect.x2 - rect.x1, height = rect.y2 - rect.y1;
+        const bool swapped = sinfo.rotated == G2D_ROT_90 || sinfo.rotated == G2D_ROT_270;
+        if (sunxifb_g2d_blit_to_fb(sinfo.rotatefbp_phy, fbp_w, fbp_h,
+            rect.x1, rect.y1, width, height,
+            finfo.smem_start, finfo.line_length / sizeof(lv_color_t),
+            vinfo.yres_virtual, rect.x1, page * vinfo.yres + rect.y1,
+            swapped ? height : width, swapped ? width : height, sinfo.rotated) >= 0)
+            return true;
+
+        note_failure(&stats.blit_failures, "G2D framebuffer copy");
+        /* A failed DMA may have damaged even pixels outside the clip. Keep
+         * the whole page dirty until a complete repair has been synced. */
+        sinfo.dirty[page] = (struct damage){0, 0, fbp_w, fbp_h};
+    }
+    copy_shadow_cpu(page, sinfo.dirty[page]);
+    if (!sync_page(page))
+        return false;
+    ++stats.cpu_fallbacks;
+    return true;
+}
+#endif
+
 static bool present_frame(void)
 {
     if (!resolve_front())
         return false;
     const unsigned page = sinfo.dbuf_en ? sinfo.fbindex : !sinfo.fbindex;
+#ifdef USE_SUNXIFB_G2D_ROTATE
+    if (!copy_shadow(page))
+        return false;
+    sinfo.dirty[page] = (struct damage){0};
+#else
     if (!sync_page(page))
         return false;
-
-#ifdef USE_SUNXIFB_G2D_ROTATE
-    /* The SDK's ION flush has no status. Both the G2D transfer and the
-     * framebuffer cache sync, in contrast, can be checked before each pan. */
-    sunxifb_mem_flush_cache(sinfo.rotatefbp, finfo.line_length * vinfo.yres);
-    if (sunxifb_g2d_blit_to_fb(sinfo.rotatefbp_phy, sinfo.rotatefbp_w,
-            sinfo.rotatefbp_h, 0, 0, sinfo.rotatefbp_w, sinfo.rotatefbp_h,
-            finfo.smem_start, finfo.line_length / sizeof(lv_color_t),
-            vinfo.yres_virtual, 0, page * vinfo.yres, vinfo.xres, vinfo.yres,
-            sinfo.rotated) < 0) {
-        note_failure(&stats.blit_failures, "G2D framebuffer copy");
-        /* The board uses ROT_0. Overwrite even a partially copied back page.
-         * With a real rotation keep the previous frame and retry next time. */
-        if (sinfo.rotated != G2D_ROT_0)
-            return false;
-        for (uint32_t y = 0; y < vinfo.yres; ++y)
-            memcpy(sinfo.screenfbp[page] + y * finfo.line_length,
-                   sinfo.rotatefbp + y * fbp_line_length, fbp_line_length);
-        if (!sync_page(page))
-            return false;
-        ++stats.cpu_fallbacks;
-    }
 #endif
     if (!sinfo.dbuf_en)
         return true;
     if (!flip_page(page))
         return false;
     ++stats.flips;
-#ifndef USE_SUNXIFB_G2D_ROTATE
-    /* Partial updates in direct mode need the new front as their starting point. */
-    fbp = sinfo.screenfbp[sinfo.fbindex];
-    memcpy(fbp, sinfo.screenfbp[page], finfo.line_length * vinfo.yres);
-#endif
     return true;
 }
 #endif
 
-/**
- * Flush a buffer to the marked area
- * @param drv pointer to driver where this function belongs
- * @param area an area where to copy `color_p`
- * @param color_p an array of pixel to copy to the `area` part of the screen
- */
-void sunxifb_flush(lv_disp_drv_t *drv, const lv_area_t *area,
-        lv_color_t *color_p) {
-#if defined(USE_SUNXIFB_DOUBLE_BUFFER) && !defined(USE_SUNXIFB_G2D_ROTATE)
-    if (!resolve_front()) {
-        if (lv_disp_flush_is_last(drv))
-            ++stats.dropped;
-        lv_disp_flush_ready(drv);
-        return;
-    }
-#endif
+static void flush_area(const lv_area_t *area, const lv_color_t *color_p)
+{
     if (!fbp || !area || !color_p || area->x1 > area->x2 || area->y1 > area->y2
             || area->x2 < 0 || area->y2 < 0
             || area->x1 > (int32_t) fbp_w - 1
             || area->y1 > (int32_t) fbp_h - 1) {
-        lv_disp_flush_ready(drv);
         return;
     }
 
@@ -436,7 +497,27 @@ void sunxifb_flush(lv_disp_drv_t *drv, const lv_area_t *area,
     const size_t row_bytes = (act_x2 - act_x1 + 1) * sizeof(lv_color_t);
     char *target = fbp;
 #ifdef USE_SUNXIFB_DOUBLE_BUFFER
-    if (sinfo.fbnum <= 1)
+    if (sinfo.fbnum > 1) {
+        const struct damage rect = {act_x1, act_y1, act_x2 + 1, act_y2 + 1};
+        sinfo.pending = true;
+#ifdef USE_SUNXIFB_G2D_ROTATE
+        damage_page(0, rect);
+        damage_page(1, rect);
+#else
+        /* With no shadow the visible page is our reference. Reconcile the
+         * back page only after any ambiguous pan has been resolved. */
+        const unsigned page = sinfo.dbuf_en ? sinfo.fbindex : !sinfo.fbindex;
+        target = sinfo.screenfbp[page];
+        if (sinfo.dbuf_en && sinfo.dirty[page].x2) {
+            const struct damage old = sinfo.dirty[page];
+            /* Skip reconciliation if this tile already replaces it all. */
+            if (rect.x1 > old.x1 || rect.y1 > old.y1 || rect.x2 < old.x2 || rect.y2 < old.y2)
+                copy_rows(page, sinfo.screenfbp[!page], old);
+            sinfo.dirty[page] = (struct damage){0};
+        }
+        damage_page(!page, rect);
+#endif
+    } else
 #endif
         target += vinfo.yoffset * finfo.line_length + vinfo.xoffset * sizeof(lv_color_t);
     for (int32_t y = act_y1; y <= act_y2; ++y) {
@@ -444,9 +525,23 @@ void sunxifb_flush(lv_disp_drv_t *drv, const lv_area_t *area,
         memcpy(target + y * fbp_line_length + act_x1 * sizeof(lv_color_t),
                color_p + source, row_bytes);
     }
+}
 
+void sunxifb_flush(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_p)
+{
+#if defined(USE_SUNXIFB_DOUBLE_BUFFER) && !defined(USE_SUNXIFB_G2D_ROTATE)
+    if (!resolve_front()) {
+        if (lv_disp_flush_is_last(drv))
+            ++stats.dropped;
+        lv_disp_flush_ready(drv);
+        return;
+    }
+#endif
+    flush_area(area, color_p);
 #ifdef USE_SUNXIFB_DOUBLE_BUFFER
-    if (sinfo.fbnum > 1 && lv_disp_flush_is_last(drv)) {
+    /* A fully clipped final tile must still present earlier valid tiles. */
+    if (sinfo.pending && lv_disp_flush_is_last(drv)) {
+        sinfo.pending = false;
         if (!present_frame())
             ++stats.dropped;
 
@@ -499,8 +594,7 @@ void sunxifb_get_sizes(uint32_t *width, uint32_t *height) {
 }
 
 void* sunxifb_alloc(size_t size, char *label) {
-#if defined(LV_USE_SUNXIFB_G2D_FILL) || defined(LV_USE_SUNXIFB_G2D_BLIT) \
-    || defined(LV_USE_SUNXIFB_G2D_BLEND) || defined(LV_USE_SUNXIFB_G2D_SCALE)
+#ifdef SUNXIFB_NEEDS_ION_DRAW_BUFFER
     return sunxifb_mem_alloc(size, label);
 #else
     return malloc(size);
@@ -508,8 +602,7 @@ void* sunxifb_alloc(size_t size, char *label) {
 }
 
 void sunxifb_free(void **data, char *label) {
-#if defined(LV_USE_SUNXIFB_G2D_FILL) || defined(LV_USE_SUNXIFB_G2D_BLIT) \
-    || defined(LV_USE_SUNXIFB_G2D_BLEND) || defined(LV_USE_SUNXIFB_G2D_SCALE)
+#ifdef SUNXIFB_NEEDS_ION_DRAW_BUFFER
     sunxifb_mem_free(data, label);
 #else
     if (*data != NULL) {
@@ -529,7 +622,7 @@ int sunxifb_set_dbuf_en(lv_disp_drv_t *drv, bool dbuf_en) {
         return -1;
     if (sinfo.dbuf_en == dbuf_en)
         return 0;
-    if (drv->draw_buf->flushing)
+    if (drv->draw_buf->flushing || sinfo.pending)
         return -2;
     if (sinfo.fbnum < 2 || !resolve_front())
         return -1;
@@ -537,11 +630,8 @@ int sunxifb_set_dbuf_en(lv_disp_drv_t *drv, bool dbuf_en) {
     /* Keep the mapping and its cache policy. A mode change alone must never
      * flip to an unprepared page or invalidate pointers used by LVGL. */
 #ifndef USE_SUNXIFB_G2D_ROTATE
-    const unsigned front = !sinfo.fbindex;
-    if (dbuf_en)
-        memcpy(sinfo.screenfbp[sinfo.fbindex], sinfo.screenfbp[front],
-               finfo.line_length * vinfo.yres);
-    fbp = sinfo.screenfbp[dbuf_en ? sinfo.fbindex : front];
+    sinfo.dirty[!sinfo.fbindex] = (struct damage){0};
+    sinfo.dirty[sinfo.fbindex] = (struct damage){0, 0, fbp_w, fbp_h};
 #endif
     sinfo.dbuf_en = dbuf_en;
     return 0;

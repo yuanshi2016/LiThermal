@@ -90,8 +90,20 @@ const Item metrics[] = {
     {Metrics, "交付均值 / 峰值", ""}, {Metrics, "采样均值 / 超时", ""},
     {Metrics, "未显示 / 重连", ""}, {Metrics, "丢屏 / 显示异常", ""}
 };
+const Item systemMetrics[] = {
+    {Metrics, "首帧 / 首次测温", ""}, {Metrics, "整机 / 应用 CPU", ""},
+    {Metrics, "可用 / 应用 RSS", ""}, {Metrics, "硬解 / 回退", ""},
+    {Metrics, "复用 / 超分合成", ""}, {Metrics, "超分拒绝 / 跳过", ""}
+};
 uint32_t collect = 0;
-char counters[Rows][48]{};
+struct Readings
+{
+    char video[Rows][48]{}, system[Rows][48]{};
+    uint64_t previous = 0;
+    VideoStats old{};
+    bool sampled = false;
+};
+Readings readings{};
 struct Row
 {
     lv_obj_t *box, *name, *value;
@@ -103,7 +115,7 @@ struct Panel
     Row rows[Rows];
     Field page = Home;
     unsigned cursor = 0;
-    bool editing = false, confirming = false;
+    bool editing = false, confirming = false, systemPage = false;
     int draft = 0;
 };
 Panel panel{};
@@ -130,7 +142,7 @@ Page page()
     case Alerts: return pageOf("测温提醒", alerts);
     case Power: return pageOf("节能与电池", power);
     case Service: return pageOf("诊断与备份", service);
-    case Metrics: return pageOf("运行统计", metrics);
+    case Metrics: return panel.systemPage ? pageOf("运行统计", systemMetrics) : pageOf("运行统计", metrics);
     default: return pageOf("高级设置", home);
     }
 }
@@ -312,11 +324,9 @@ void render()
         return;
     }
     lv_label_set_text(panel.title, menu.heading);
-    snprintf(text, sizeof(text), "%02u / %02u", panel.cursor + 1, menu.count);
-    lv_label_set_text(panel.position, text);
     const bool stats = panel.page == Metrics;
-    if (stats)
-        lv_label_set_text(panel.position, "LIVE");
+    snprintf(text, sizeof(text), "%02u / %02u", panel.cursor + 1, menu.count);
+    lv_label_set_text(panel.position, stats ? (panel.systemPage ? "LIVE  2 / 2" : "LIVE  1 / 2") : text);
     const int pitch = std::min(37, 156 / int(menu.count));
     for (unsigned i = 0; i < Rows; ++i)
     {
@@ -335,6 +345,7 @@ void render()
         lv_label_set_text(row.name, item.title);
         if (stats)
         {
+            const auto &counters = panel.systemPage ? readings.system : readings.video;
             lv_label_set_text(row.value, counters[i][0] ? counters[i] : "--");
             continue;
         }
@@ -357,8 +368,9 @@ void render()
     }
     if (stats)
     {
-        lv_label_set_text(panel.tip, "交付耗时从解码完成算起");
-        lv_label_set_text(panel.keys, "F2 返回      F3 退出");
+        lv_label_set_text(panel.tip, panel.systemPage ? "从应用启动计时，应用 CPU 每核 100%" :
+                                                      "交付耗时从解码完成算起");
+        lv_label_set_text(panel.keys, "旋转或按下翻页   F2 返回   F3 退出");
         return;
     }
     lv_label_set_text(panel.tip, choice.field == PhotoSR && globalSettings.preserveUI ?
@@ -435,7 +447,7 @@ Action input(int steps, bool enter, bool back, bool exit)
     else if (exit)
         return close();
     else if (panel.page == Metrics)
-        return Action::None;
+        panel.systemPage = !panel.systemPage;
     else if (panel.confirming)
     {
         panel.editing = panel.confirming = false;
@@ -487,8 +499,9 @@ Action input(int steps, bool enter, bool back, bool exit)
         {
             if (field == Metrics)
             {
+                panel.systemPage = false;
                 if (!collect)
-                    memset(counters, 0, sizeof(counters));
+                    readings = {};
                 collect = 1;
             }
             panel.page = field;
@@ -525,29 +538,38 @@ bool statsRequested() { return collect != 0; }
 bool metricsVisible() { return panel.root && panel.page == Metrics; }
 bool coversPreview() { return panel.root && !tuning() && !metricsVisible(); }
 
-void refreshMetrics(const DiagnosticSnapshot &s, uint64_t now)
+namespace
 {
-    // Rate over the current interval, averages since collection was enabled.
-    static uint64_t previous;
-    static VideoStats old;
+template <typename T>
+void pairValues(char (&row)[48], T left, T right, const char *unit, const char *suffix = "")
+{
+    // Keep a missing sample distinct from zero and leave space for the name.
+    const auto cell = [suffix](char (&text)[12], T value) -> const char * {
+        if (value < 0)
+            return "--";
+        const unsigned limit = *suffix ? 9999 : 999999;
+        if (uint64_t(value) > limit)
+            snprintf(text, sizeof(text), "%u+%s", limit, suffix);
+        else
+            snprintf(text, sizeof(text), "%u%s", unsigned(value), suffix);
+        return text;
+    };
+    char a[12], b[12];
+    snprintf(row, sizeof(row), "%s / %s%s", cell(a, left), cell(b, right), unit);
+}
+
+void videoMetrics(const DiagnosticSnapshot &s, uint64_t interval)
+{
     const auto &v = s.video;
-    if (!v.enabled || !collect || v.decoded < old.decoded || v.delivered < old.delivered || previous > now)
+    auto &counters = readings.video;
+    // Rate over the current interval, averages since collection was enabled.
+    if (interval)
     {
-        previous = 0;
-        old = {};
-        memset(counters, 0, sizeof(counters));
-        if (!v.enabled || !collect)
-            return;
-    }
-    if (previous && now - previous < 1000)
-        return;
-    if (previous)
-    {
-        const auto rate = [now](uint64_t count) {
-            return std::min(999.9, count * 1000.0 / (now - previous));
+        const auto rate = [interval](uint64_t count) {
+            return std::min(999.9, count * 1000.0 / interval);
         };
-        snprintf(counters[0], 48, "%.1f / %.1f fps", rate(v.decoded - old.decoded),
-                 rate(v.delivered - old.delivered));
+        snprintf(counters[0], 48, "%.1f / %.1f fps", rate(v.decoded - readings.old.decoded),
+                 rate(v.delivered - readings.old.delivered));
     }
     const auto millis = [](uint64_t micros, uint64_t count) {
         return count ? std::min(9999.9, (micros / 1000.0) / count) : 0.0;
@@ -562,8 +584,38 @@ void refreshMetrics(const DiagnosticSnapshot &s, uint64_t now)
                  count(s.sampling.timeouts));
     snprintf(counters[4], 48, "%u / %u", count(v.replaced), count(v.reconnects));
     snprintf(counters[5], 48, "%u / %u", count(s.dropped), count(s.cacheFailures + s.blitFailures + s.panFailures));
-    previous = now;
-    old = v;
+    pairValues(readings.system[3], v.cedarDecoded, v.cedarFallback, " 帧");
+    pairValues(readings.system[4], v.reused, v.srMerged, " 帧");
+    pairValues(readings.system[5], v.srRejected, v.srSkipped, " 帧");
+}
+}
+
+void refreshMetrics(const DiagnosticSnapshot &s, uint64_t now)
+{
+    if (!collect)
+    {
+        if (readings.sampled)
+            readings = {};
+        return;
+    }
+    const auto &v = s.video;
+    const bool continuous = readings.sampled && now >= readings.previous &&
+        v.enabled == readings.old.enabled && v.decoded >= readings.old.decoded &&
+        v.delivered >= readings.old.delivered;
+    if (continuous && now - readings.previous < 1000)
+        return;
+    // Populate both pages at once so flipping pages neither waits for the
+    // next report nor resets the rate calculation.
+    memset(readings.video, 0, sizeof(readings.video));
+    memset(readings.system, 0, sizeof(readings.system));
+    pairValues(readings.system[0], s.boot.previewMs, s.boot.temperatureMs, " ms");
+    pairValues(readings.system[1], s.system.busyPercent, s.system.processPercent, "", "%");
+    pairValues(readings.system[2], s.system.availableKiB, s.system.rssKiB, " KiB");
+    if (v.enabled)
+        videoMetrics(s, continuous ? now - readings.previous : 0);
+    readings.previous = now;
+    readings.old = v;
+    readings.sampled = true;
     if (metricsVisible())
         render();
 }

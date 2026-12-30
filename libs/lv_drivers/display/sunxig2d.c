@@ -35,7 +35,7 @@
 /**********************
  *  STATIC VARIABLES
  **********************/
-static int g_g2dfd;
+static int g_g2dfd = -1;
 static g2d_fmt_enh g_format;
 
 #ifdef LV_USE_SUNXIFB_G2D_BLEND
@@ -50,7 +50,7 @@ static uint32_t color_key;
  *   GLOBAL FUNCTIONS
  **********************/
 bool sunxifb_g2d_init(uint32_t bits_per_pixel) {
-    if (g_g2dfd > 0)
+    if (g_g2dfd >= 0)
         return true;
 
     if ((g_g2dfd = open("/dev/g2d", O_RDWR)) < 0) {
@@ -91,9 +91,9 @@ bool sunxifb_g2d_init(uint32_t bits_per_pixel) {
 }
 
 void sunxifb_g2d_deinit() {
-    if (g_g2dfd > 0) {
+    if (g_g2dfd >= 0) {
         close(g_g2dfd);
-        g_g2dfd = 0;
+        g_g2dfd = -1;
     }
 }
 

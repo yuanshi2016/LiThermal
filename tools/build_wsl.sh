@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the current application from WSL2 or Linux. Never update either checkout.
 set -euo pipefail
+umask 022
 src="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
 compiler="${1:-$src/../LiThermal_Compiler}"
 destination="${2:-$src/build}"
@@ -30,7 +31,19 @@ else
 fi
 export STAGING_DIR="$work/sdk/target"
 prefix="$work/sdk/toolchain-sunxi-musl/toolchain/bin/arm-openwrt-linux-"
+# GCC 6 has no -fmacro-prefix-map. Give the compiler relative project
+# paths so __FILE__ in assertions never embeds the random staging name.
+cat > "$work/relative.sh" <<'LAUNCHER'
+set -euo pipefail
+src=$1
+shift
+relative=$(realpath --relative-to="$PWD" "$src")
+exec "${@//"$src"/"$relative"}"
+LAUNCHER
+launcher="bash;$work/relative.sh;$work/source"
+epoch=$(git -C "$src" show -s --format=%ct "$base")
 cmake -S "$work/source" -B "$work/build" -DROOTPATH="$work/sdk" \
+    -DCMAKE_C_COMPILER_LAUNCHER="$launcher" -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher" \
     -DCMAKE_TOOLCHAIN_FILE="$work/source/toolchain.cmake" -DLITHERMAL_REVISION="$version"
 cmake --build "$work/build" --target LiThermal --parallel "$jobs"
 
@@ -54,7 +67,8 @@ chmod 755 "$package"/UDISK/*
     fi
     sha256sum UDISK/* build-info.txt source.sha256 "${notices[@]}" > SHA256SUMS
     sha256sum -c SHA256SUMS
-    tar -czf "$work/LiThermal-armhf.tar.gz" UDISK SHA256SUMS source.sha256 build-info.txt "${notices[@]}"
+    tar --sort=name --mtime="@$epoch" --numeric-owner --owner=0 --group=0 \
+        -cf - UDISK SHA256SUMS source.sha256 build-info.txt "${notices[@]}" | gzip -n > "$work/LiThermal-armhf.tar.gz"
 )
 mkdir -p -- "$destination"
 output=$(mktemp -d "$destination/LiThermal-armhf.XXXXXXXX")

@@ -1,5 +1,7 @@
 #pragma once
 #include "cameraWorker.h"
+#include "runtimeStats.h"
+#include "systemTuning.h"
 #include "videoPlayer.h"
 #include <condition_variable>
 #include <mutex>
@@ -18,6 +20,8 @@ struct DiagnosticSnapshot
 {
     uint64_t uptimeMs = 0;
     uint32_t videoSession = 0;
+    StartupStats boot{};
+    SystemStats system{};
     VideoStats video{};
     SamplingStats sampling{};
     StorageInfo storage{};

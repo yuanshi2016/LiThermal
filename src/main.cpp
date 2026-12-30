@@ -1,34 +1,38 @@
 #include <cerrno>
 #include "runtimeStats.h"
+#include "bootPolicy.h"
 #include "diagnosticLog.h"
 #include "my_main.h"
 #include "lv_drivers/display/sunxifb.h"
 
 int main()
 {
+    const auto start = monotonicMs();
+    boot::options("/mnt/UDISK");
+    startupBegin(start);
     traceEvent("Application start");
-    // Preserve the original one-second grace period on slow boots, but
-    // proceed immediately when the board drivers already exist.
-    for (int i = 0; i < 40; ++i)
-    {
-        if (access("/dev/fb0", R_OK | W_OK) == 0 && access("/dev/disp", R_OK | W_OK) == 0 &&
-            access("/dev/g2d", R_OK | W_OK) == 0 && access("/dev/ion", R_OK | W_OK) == 0 &&
-            access("/dev/input/event0", R_OK) == 0 && access("/dev/input/event2", R_OK) == 0 &&
-            access("/dev/ttyS3", R_OK | W_OK) == 0)
-            break;
-        usleep(25000);
-    }
-    // Do not let FFmpeg log RTSP URLs containing credentials.
+    // Never log a camera URL, even while the display is still initializing.
     av_log_set_level(AV_LOG_QUIET);
+    const auto launch = monotonicMs();
+    const bool connecting = waitboot_start_video();
+    if (connecting)
+        startupMark(StartupStage::VideoStarted, launch);
+    if (boot::awaitDrivers(boot::drivers, [](unsigned ms) { usleep(ms * 1000); }))
+        startupMark(StartupStage::DriversReady, monotonicMs());
     if (mkdir(GALLERY_PATH, 0755) != 0 && errno != EEXIST)
         perror("Create gallery");
     if (!HAL::init())
+    {
+        videoPlayer.stop();
         return 1;
+    }
+    startupMark(StartupStage::HalReady, monotonicMs());
     startGalleryIndex();
     lv_obj_clear_flag(lv_scr_act(), LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(lv_layer_top(), LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(lv_layer_sys(), LV_OBJ_FLAG_SCROLLABLE);
-    waitboot_scr_load(lv_scr_act());
+    if (connecting)
+        waitboot_scr_load(lv_scr_act());
     videoPlayer.watchStorage(GALLERY_PATH);
     camera_ui_init();
     switch (settings_source())

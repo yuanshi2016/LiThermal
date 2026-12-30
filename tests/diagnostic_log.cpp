@@ -129,6 +129,10 @@ static void snapshot()
     DiagnosticSnapshot sample;
     sample.uptimeMs = UINT64_MAX;
     sample.videoSession = 17;
+    sample.boot.previewMs = 735;
+    sample.system.rssKiB = 23000;
+    sample.video.cedarDecoded = 800;
+    sample.video.reused = 19;
     sample.video.enabled = true;
     sample.video.decoded = 3584;
     sample.video.maxDeliveryUs = 49187;
@@ -151,6 +155,8 @@ static void snapshot()
     assert(contents(first) == "host" && contents(second) == "host");
     const auto text = contents(third);
     for (auto field : {"uptime_ms=18446744073709551615", "video_session=17", "decoded=3584",
+                       "first_preview_ms=735", "first_sample_ms=-1", "app_rss_kib=23000",
+                       "cpu_window_ms=-1", "cedar_decoded=800", "cedar_fallback=0", "jpeg_reused=19",
                        "max_delivery_us=49187", "sample_requests=291", "sample_frozen=12",
                        "storage_error=changed", "storage_available_bytes=8589934592",
                        "flips=54", "cpu_fallbacks=7", "events_suppressed=99",

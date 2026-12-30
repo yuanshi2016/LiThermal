@@ -17,7 +17,7 @@ printf 'SDK %s\n' "$sdk_rev"
 if [[ -n "${LITHERMAL_APP_REV:-}" ]]; then
     app_rev=$(git -C "$src" rev-parse --verify "$LITHERMAL_APP_REV^{commit}")
     mkdir "$work/source"
-    git -C "$src" archive "$app_rev" -- include libs linux_include rlottie_inc src tests toolchain.cmake |
+    git -C "$src" archive "$app_rev" -- include libs linux_include rlottie_inc src tests toolchain.cmake tools/tina_image.py |
         tar -xf - -C "$work/source"
     src="$work/source"
     printf 'Application %s\n' "$app_rev"
@@ -33,6 +33,12 @@ fi
 # A sysroot passed via -L can redirect open("/") and break openat() on a
 # temporary test album. Use an explicit musl loader and keep the host root.
 runner="$qemu;-cpu;cortex-a7;-L;/;-E;LD_LIBRARY_PATH=$work/qemu:$lib:$STAGING_DIR/lib:$toolchain/lib;$toolchain/lib/ld-musl-armhf.so.1"
+if [[ -n "${LITHERMAL_TINA_IMG:-}" ]]; then
+    python3 -B "$src/tools/tina_image.py" "$LITHERMAL_TINA_IMG" --runtime "$work/board"
+    sysroot="$work/board/sysroot"
+    runner="$qemu;-cpu;cortex-a7;-L;/;-E;LD_LIBRARY_PATH=$sysroot/usr/lib:$sysroot/lib;$sysroot/lib/libc.so"
+    echo "Using the original Tina runtime under QEMU"
+fi
 cmake -S "$src/tests" -B "$work/build" -DLITHERMAL_UI_TESTS=ON -DROOTPATH="$work/sdk" \
     -DCMAKE_TOOLCHAIN_FILE="$src/toolchain.cmake" -DCMAKE_CXX_FLAGS=-O2 \
     -DCMAKE_CROSSCOMPILING_EMULATOR="$runner"

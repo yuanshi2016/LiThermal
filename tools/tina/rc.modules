@@ -1,0 +1,14 @@
+#!/bin/sh
+# Sourced after UDISK is mounted. A missing installation, or one marker
+# on the card, restores the manufacturer's complete boot policy.
+if [ ! -f /mnt/UDISK/LiThermal ] || [ ! -f /mnt/UDISK/thermalcamera.sh ] ||
+   [ -e /mnt/UDISK/LiThermal.stock ]; then
+    . /etc/init.d/rc.modules.stock
+else
+    # USB storage and GPADC are built into this kernel. Keep the original
+    # input-module order, skip the XR829 power write, WLAN and supplicant.
+    export boot_partition=$(fw_printenv -n boot_partition 2>/dev/null)
+    if [ "$boot_partition" = boot ]; then
+        /sbin/insmod /lib/modules/5.4.61/gt9xxnew_ts.ko
+    fi
+fi

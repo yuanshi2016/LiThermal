@@ -1,4 +1,5 @@
 #include "thermalReview.h"
+#include "systemTuning.h"
 #include "utils/thermalFiles.h"
 #include "my_main.h"
 #include <new>
@@ -147,6 +148,7 @@ void Review::save(const char *directory)
     try
     {
         writer = std::thread([this, path = std::string(directory), image, roi, base, shift] {
+            tuneBackgroundThread();
             try
             {
                 if (!exportCsv(path.c_str(), image->source, image->data, roi,

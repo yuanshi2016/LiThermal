@@ -164,21 +164,28 @@ static uint64_t average(uint64_t total, uint64_t count)
 void VideoPlayer::run(const std::string &url)
 {
     VideoCodec codec(stopping);
+    const char *cedar = std::getenv("LITHERMAL_CEDAR_MJPEG");
+    const auto mode = cedar && cedar[0] == '1' && !cedar[1] ?
+                      VideoCodec::Input::Cedar : VideoCodec::Input::Live;
     PreviewTone tone;
     const uint64_t start = monotonicMs();
     const bool logStats = runtimeStatsEnabled();
-    bool linkReady = false;
+    bool linkReady = false, seenLink = false;
     int retryMs = 500;
     unsigned attempts = 0;
     while (!stopping)
     {
         const uint64_t attempt = monotonicMs();
         const bool cameraReady = cameraUtils.checkCameraConnection() && cameraUtils.setCameraIP();
+        if (cameraReady && !linkReady)
+            startupMark(StartupStage::UsbReady, monotonicMs());
         if (cameraReady != linkReady)
             traceEvent(cameraReady ? "usb0 configured" : "usb0 unavailable");
         linkReady = cameraReady;
-        if (cameraReady && codec.open(url.c_str()))
+        seenLink |= cameraReady;
+        if (cameraReady && codec.open(url.c_str(), mode))
         {
+            startupMark(StartupStage::StreamReady, monotonicMs());
             PreviewBudget budget;
             uint64_t lastLog = monotonicMs();
             bool first = true;
@@ -195,6 +202,8 @@ void VideoPlayer::run(const std::string &url)
                 const unsigned view = previewEpoch;
                 const bool visible = !(view & 1u);
                 const uint64_t received = monotonicMs();
+                if (first)
+                    startupMark(StartupStage::Decoded, received);
                 const unsigned quality = previewQuality.load();
                 const bool timeConversion = timed || (visible && PreviewQuality::unpack(quality).superResolution);
                 const uint64_t decodedAt = timeConversion ? av_gettime_relative() : 0;
@@ -223,6 +232,9 @@ void VideoPlayer::run(const std::string &url)
                     if (measure)
                     {
                         ++counters.decoded;
+                        counters.cedarDecoded += codec.path() == VideoCodec::Path::Cedar;
+                        counters.cedarFallback += codec.path() == VideoCodec::Path::Fallback;
+                        counters.reused += codec.path() == VideoCodec::Path::Reused;
                         counters.decodeUs += decodeUs;
                         counters.maxDecodeUs = std::max(counters.maxDecodeUs, decodeUs);
                         if (visible)
@@ -298,10 +310,15 @@ void VideoPlayer::run(const std::string &url)
         codec.closeInput();
         if (stopping)
             break;
+        // Starting the worker before the display can outrun USB enumeration.
+        // Only poll the local link more frequently during that first second.
+        const bool booting = !seenLink && monotonicMs() - start < 1000;
+        const int delay = booting ? 100 : retryMs;
         if (++attempts <= 3 || attempts % 30 == 0)
-            fprintf(stderr, "Video unavailable, retrying in %d ms\n", retryMs);
-        for (int ms = 0; !stopping && ms < retryMs; ms += 25)
+            fprintf(stderr, "Video unavailable, retrying in %d ms\n", delay);
+        for (int ms = 0; !stopping && ms < delay; ms += 25)
             usleep(25000);
-        retryMs = std::min(2000, retryMs * 2);
+        if (!booting)
+            retryMs = std::min(2000, retryMs * 2);
     }
 }

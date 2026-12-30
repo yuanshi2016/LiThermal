@@ -102,7 +102,7 @@ std::string DiagnosticLog::report(const DiagnosticSnapshot &s, const History &lo
     text += "LiThermal diagnostics v1\nrevision=";
     text += revision();
     text += '\n';
-    const auto field = [&](const char *name, uint64_t value) {
+    const auto field = [&](const char *name, auto value) {
         text += name;
         text += '=';
         text += std::to_string(value);
@@ -110,9 +110,30 @@ std::string DiagnosticLog::report(const DiagnosticSnapshot &s, const History &lo
     };
     field("clock_ms", now);
     field("uptime_ms", s.uptimeMs);
+    field("app_start_ms", s.boot.startMs);
+    field("drivers_ready_ms", s.boot.driversReadyMs);
+    field("hal_ready_ms", s.boot.halReadyMs);
+    field("video_started_ms", s.boot.videoStartedMs);
+    field("usb_ready_ms", s.boot.usbReadyMs);
+    field("stream_ready_ms", s.boot.streamReadyMs);
+    field("first_decoded_ms", s.boot.decodedMs);
+    field("first_preview_ms", s.boot.previewMs);
+    field("first_sample_ms", s.boot.temperatureMs);
+    field("cpu_online", s.system.onlineCpus);
+    field("cpu_window_ms", s.system.windowMs);
+    field("cpu_busy_pct", s.system.busyPercent);
+    field("app_cpu_pct", s.system.processPercent);
+    field("app_rss_kib", s.system.rssKiB);
+    field("mem_available_kib", s.system.availableKiB);
+    field("background_nice", s.system.backgroundEnabled);
+    field("background_adjusted", s.system.backgroundAdjusted);
+    field("background_skipped", s.system.backgroundSkipped);
     field("video_session", s.videoSession);
     field("video_stats_enabled", s.video.enabled);
     field("decoded", s.video.decoded);
+    field("cedar_decoded", s.video.cedarDecoded);
+    field("cedar_fallback", s.video.cedarFallback);
+    field("jpeg_reused", s.video.reused);
     field("converted", s.video.converted);
     field("skipped", s.video.skipped);
     field("sr_merged", s.video.srMerged);
@@ -203,6 +224,7 @@ bool DiagnosticLog::requestExport(const DiagnosticSnapshot &snapshot)
 
 void DiagnosticLog::save(const DiagnosticSnapshot &snapshot, const History &log, uint64_t now)
 {
+    tuneBackgroundThread();
     DiagnosticStatus output;
     try
     {

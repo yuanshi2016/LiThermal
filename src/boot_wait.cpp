@@ -12,16 +12,21 @@ void waitboot_on_frame()
         lv_obj_del(bootLayer);
 }
 
-void waitboot_scr_load(lv_obj_t *parent)
+bool waitboot_start_video()
 {
     // The video worker owns usb0 detection, address configuration and retries.
     const auto &config = cameraConfig();
     if (!config.valid())
     {
         fprintf(stderr, "Camera configuration error: %s\n", config.error);
-        return;
+        return false;
     }
     videoPlayer.start(config.rtspUrl());
+    return true;
+}
+
+void waitboot_scr_load(lv_obj_t *parent)
+{
     if (bootLayer)
         return;
     bootLayer = lv_obj_create(parent);

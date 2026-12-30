@@ -30,15 +30,20 @@ struct EncodedFrame
 class VideoCodec
 {
 public:
-    explicit VideoCodec(const std::atomic<bool> &stop) : stopping(stop) {}
-    ~VideoCodec() { closeInput(); }
+    // Only the live worker opts into reuse or a board decoder. Gallery
+    // playback and file checks always use the original software decoder.
+    enum class Input { File, Live, Cedar };
+    enum class Path { Software, Reused, Cedar, Fallback };
+    explicit VideoCodec(const std::atomic<bool> &stop);
+    ~VideoCodec();
     VideoCodec(const VideoCodec &) = delete;
     VideoCodec &operator=(const VideoCodec &) = delete;
 
-    bool open(const char *url);
+    bool open(const char *url, Input mode = Input::File);
     void closeInput();
     // Optional decoder timing in microseconds, excluding demux/network waits.
     bool readFrame(uint64_t *decodeUs = nullptr);
+    Path path() const { return decodedBy; }
     bool convert(uint8_t *pixels, size_t capacity, unsigned quality = 0,
                  uint64_t frameMs = 0, unsigned epoch = 0, bool allowFusion = true);
     PreviewFusion fusion() const { return preview.fusion(); }
@@ -53,10 +58,18 @@ private:
     AVFormatContext *input = nullptr;
     AVCodecContext *decoder = nullptr;
     AVFrame *frame = nullptr;
+    const AVFrame *output = nullptr;
     AVPacket *packet = nullptr;
+    AVPacket *previous = nullptr;
+    struct CedarDecoder;
+    std::unique_ptr<CedarDecoder> cedar;
+    Input mode = Input::File;
+    Path decodedBy = Path::Software;
+    bool triedCedar = false;
     PreviewFilter preview;
     int streamIndex = -1;
     int64_t deadline = 0;
     static int interrupt(void *opaque);
     bool initInput(const char *url);
+    int decodePacket();
 };

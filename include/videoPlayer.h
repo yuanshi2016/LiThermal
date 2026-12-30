@@ -12,6 +12,9 @@ struct VideoStats
 {
     bool enabled = false;
     uint64_t decoded = 0, converted = 0, skipped = 0;
+    // Subsets of decoded (accepted frames). Reuse retains a new packet and
+    // timestamp. Fallback counts software frames while Cedar was requested.
+    uint64_t cedarDecoded = 0, cedarFallback = 0, reused = 0;
     uint64_t delivered = 0, replaced = 0, reconnects = 0;
     uint64_t srMerged = 0, srRejected = 0, srSkipped = 0;
     uint64_t decodeUs = 0, convertUs = 0, deliveryUs = 0;

@@ -1,5 +1,6 @@
 #include "utils/filenameAllocator.h"
 #include "mediaStage.h"
+#include "systemTuning.h"
 #include <atomic>
 #include <bitset>
 #include <cerrno>
@@ -525,6 +526,7 @@ class GalleryIO
 
     void run()
     {
+        tuneBackgroundThread();
         std::unique_lock<std::mutex> lock(mutex);
         for (;;)
         {

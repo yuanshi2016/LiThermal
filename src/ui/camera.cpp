@@ -232,6 +232,8 @@ static bool exporting;
 
 void camera_export_diagnostics()
 {
+    diagnostics.boot = startupStats();
+    diagnostics.system = systemStats(monotonicMs());
     if (exporting)
         camera_notice("DIAGNOSTICS BUSY");
     else if ((exporting = diagnosticLog.requestExport(diagnostics)))
@@ -316,6 +318,8 @@ static void updateDiagnostics(const VideoStatus &previous, const CameraEvents &e
     diagnostics.dropped = display.dropped;
     if (requested || runtimeStatsEnabled() || diagnostics.video.enabled)
     {
+        diagnostics.boot = startupStats();
+        diagnostics.system = systemStats(now);
         diagnostics.video = videoPlayer.stats();
         device::refreshMetrics(diagnostics, now);
     }
@@ -419,6 +423,12 @@ void camera_ui_update()
         waitboot_on_frame();
         image.data = video.newFrame;
         lv_img_set_src(preview, &image);
+        static bool firstDelivery = true;
+        if (firstDelivery)
+        {
+            firstDelivery = false;
+            startupMark(StartupStage::Preview, monotonicMs());
+        }
         lv_obj_clear_flag(preview, LV_OBJ_FLAG_HIDDEN);
         if (!previous.session)
             lv_obj_fade_in(preview, 500, 0);
@@ -453,7 +463,10 @@ void camera_ui_update()
         uiTemperature = {};
     if (uiTemperature.state == TemperatureState::Valid &&
         (previousTemperature.state != TemperatureState::Valid || previousTemperature.session != video.session))
+    {
+        startupMark(StartupStage::Temperature, monotonicMs());
         traceEvent("Temperature valid");
+    }
     monitor.update(uiTemperature, video.session, monotonicMs(), globalSettings);
     updateIndicators(events, live, now);
     updateDiagnostics(previous, events, now, !covered, fresh);

@@ -61,6 +61,8 @@ static void boot()
 {
     auto *screen = lv_scr_act();
     const auto children = lv_obj_get_child_cnt(screen);
+    assert(waitboot_start_video() && starts == 1);
+    assert(lv_obj_get_child_cnt(screen) == children);
     waitboot_scr_load(screen);
     assert(starts == 1 && lv_obj_get_child_cnt(screen) > children);
     advance(100);
@@ -71,6 +73,7 @@ static void boot()
     advance(9000); // A cancelled deletion must not fire on a later object.
     assert(lv_obj_is_valid(later));
     lv_obj_del(later);
+    assert(waitboot_start_video() && starts == 2);
     waitboot_scr_load(screen);
     advance(600);
     assert(starts == 2 && lv_obj_get_child_cnt(screen) > children);

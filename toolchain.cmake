@@ -3,3 +3,13 @@ set(CMAKE_SYSTEM_PROCESSOR arm)
 set(CROSS_CHAIN_PATH  ${ROOTPATH}/toolchain-sunxi-musl/toolchain/bin/)
 set(CMAKE_C_COMPILER ${CROSS_CHAIN_PATH}arm-openwrt-linux-gcc)
 set(CMAKE_CXX_COMPILER ${CROSS_CHAIN_PATH}arm-openwrt-linux-g++)
+
+# Only the SDK matching the T113 image provides this optional decoder.
+function(lithermal_cedar target)
+    set(cedar_headers "${ROOTPATH}/target/usr/include/allwinner/include")
+    if(EXISTS "${cedar_headers}/vdecoder.h")
+        target_include_directories(${target} PRIVATE "${cedar_headers}")
+        target_compile_definitions(${target} PRIVATE LITHERMAL_CEDAR_MJPEG=1)
+        target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+endfunction()

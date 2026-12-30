@@ -1,6 +1,7 @@
 // Linux regression tests with real FFmpeg and a local, synthetic MJPEG stream.
 // Mock only the board-facing services. Never configure usb0 or contact a camera.
 #include "cameraWorker.h"
+#include "runtimeStats.h"
 #include "videoPlayer.h"
 #include "recordingFile.h"
 #include "utils/mediaFile.h"
@@ -25,7 +26,14 @@ static const std::string valid = R"({"ThermometryRulesTemperatureInfoList":{
 static std::atomic<int> paletteWrites{0};
 static std::atomic<bool> stalled{false};
 CameraUtils cameraUtils;
-bool CameraUtils::checkCameraConnection() { return true; }
+static std::atomic<unsigned> missedLinks{0};
+bool CameraUtils::checkCameraConnection()
+{
+    if (!missedLinks)
+        return true;
+    --missedLinks;
+    return false;
+}
 bool CameraUtils::setCameraIP() { return true; }
 void CameraUtils::initHTTPClient() {}
 bool CameraUtils::setCenterMeasure(bool) { return true; }
@@ -289,6 +297,7 @@ static void hiddenPreviewTest()
     const uint32_t session = status.session;
     auto counts = player.stats();
     assert(counts.enabled && counts.decoded == counts.skipped && !counts.converted && !counts.delivered);
+    assert(counts.reused == counts.decoded - 1);
     assert(player.startRecording("covered"));
     waitFor([&] { return player.poll().recording == RecordState::Recording; });
     const uint64_t resume = monotonicMs();
@@ -358,10 +367,15 @@ static void hiddenPreviewTest()
 
 static void playerTests()
 {
+    startupBegin(monotonicMs());
+    missedLinks = 2; // The video worker starts before the simulated NCM link.
     VideoPlayer player;
     player.start("input.mjpeg");
     VideoStatus status{};
     waitFor([&] { status = player.poll(); return status.session && status.newFrame; });
+    const auto startup = startupStats();
+    assert(!missedLinks && startup.usbReadyMs >= 180 && startup.usbReadyMs < 1200);
+    assert(startup.streamReadyMs >= startup.usbReadyMs && startup.decodedMs >= startup.streamReadyMs);
     const unsigned id = status.session;
     assert(status.fresh(status.frameMs + PreviewTimeoutMs - 1));
     assert(!status.fresh(status.frameMs + PreviewTimeoutMs));
@@ -376,6 +390,7 @@ static void playerTests()
     waitFor([&] { status = player.poll(); return !status.session && status.recording == RecordState::Interrupted; });
     assert(!player.startRecording("offline"));
     waitFor([&] { status = player.poll(); return status.session > id && status.newFrame; });
+    assert(startupStats().decodedMs == startup.decodedMs);
     assert(player.startRecording("shutdown"));
     waitFor([&] { return player.poll().recording == RecordState::Recording; });
     assert(player.stop());

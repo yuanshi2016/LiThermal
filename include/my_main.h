@@ -41,6 +41,7 @@ extern bool global_poweroff_request;
 extern TemperatureSample uiTemperature; // Only the LVGL thread reads or writes this copy.
 
 // 等待动画
+bool waitboot_start_video();
 void waitboot_scr_load(lv_obj_t *parent);
 void waitboot_on_frame();
 

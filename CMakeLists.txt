@@ -29,4 +29,7 @@ include_directories(rlottie_inc)
 
 add_subdirectory(libs/lvgl)
 add_subdirectory(libs/lv_drivers)
-target_link_libraries(${PROJECT_NAME} lvgl lv_drivers uapi avcodec avformat avutil swscale pthread rlottie m)
+target_link_libraries(${PROJECT_NAME} PRIVATE lvgl lv_drivers uapi avcodec avformat avutil swscale pthread rlottie m)
+if(COMMAND lithermal_cedar)
+    lithermal_cedar(${PROJECT_NAME})
+endif()
