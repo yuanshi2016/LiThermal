@@ -44,7 +44,15 @@ TemperatureSample CameraUtils::getTemperature()
     return sample;
 }
 
-void waitboot_on_frame() {}
+static bool booting;
+static VideoLink lastLink;
+bool waitboot_update(VideoLink link, bool frameReady)
+{
+    lastLink = link;
+    if (frameReady)
+        booting = false;
+    return booting;
+}
 static bool indexing;
 bool galleryIndexBusy() { return indexing; }
 static int filenames;
@@ -427,8 +435,13 @@ int main(int argc, char **argv)
     widget_graph_updateSettings();
     ui_crosshairs_create();
     cameraWorker.start();
+    booting = true;
+    camera_ui_update();
+    assert(hidden(status) && lastLink == VideoLink::WaitingForUsb);
+    booting = false;
     camera_ui_update();
     assert(labelIs("VIDEO OFFLINE") && hidden(preview) && hidden(sharing));
+    assert(lv_obj_get_style_text_color(status, LV_PART_MAIN).full == lv_color_white().full);
     if (argc == 1)
         checkSleepingFailure();
 
@@ -447,6 +460,7 @@ int main(int argc, char **argv)
     assert(argc == 1);
     sendFrames(peer, 1100 * 1024);
     until([] { return uiTemperature.state == TemperatureState::Valid; });
+    assert(lastLink == VideoLink::StreamOpen);
     assert(!hidden(preview) && hidden(status) && !hidden(crosshairs_max_obj));
     const auto session = uiTemperature.session;
     auto *control = lv_obj_get_child(lv_layer_top(), 2);

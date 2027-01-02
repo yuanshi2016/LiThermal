@@ -21,6 +21,9 @@ struct VideoStats
     uint64_t maxDecodeUs = 0, maxConvertUs = 0, maxDeliveryUs = 0;
 };
 
+// Current connection attempt. Unlike startup statistics this follows retries.
+enum class VideoLink { WaitingForUsb, OpeningStream, StreamOpen };
+
 struct VideoStatus
 {
     uint32_t session; // Zero until the first successfully decoded frame.
@@ -31,6 +34,7 @@ struct VideoStatus
     RecordState stoppingError = RecordState::Idle;
     StorageInfo storage{};
     bool timelineError = false;
+    VideoLink link = VideoLink::WaitingForUsb;
 
     RecordState recordingDisplay() const
     {
@@ -66,6 +70,7 @@ public:
 private:
     std::thread worker;
     std::atomic<bool> stopping{false};
+    std::atomic<VideoLink> link{VideoLink::WaitingForUsb};
     std::mutex mutex;
     VideoRecorder recorder;
     uint32_t session = 0;

@@ -43,7 +43,7 @@ extern TemperatureSample uiTemperature; // Only the LVGL thread reads or writes 
 // 等待动画
 bool waitboot_start_video();
 void waitboot_scr_load(lv_obj_t *parent);
-void waitboot_on_frame();
+bool waitboot_update(VideoLink link, bool firstFrame);
 
 // 电源管理相关
 bool PowerManager_getBattery(int16_t &millivolts, bool &charging);

@@ -83,6 +83,8 @@ static lv_obj_t *makeLabel(lv_obj_t *parent, lv_align_t align, int y)
     auto *label = lv_label_create(parent);
     lv_obj_set_style_bg_color(label, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(label, LV_OPA_80, 0);
+    // Top and system layers do not inherit the screen theme's text color.
+    lv_obj_set_style_text_color(label, lv_color_white(), 0);
     lv_obj_set_style_pad_all(label, 3, 0);
     lv_obj_align(label, align, 0, y);
     lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
@@ -490,11 +492,11 @@ void camera_ui_update()
     video = videoPlayer.poll();
     const uint64_t now = monotonicMs();
     const bool fresh = video.fresh(now);
+    const bool booting = waitboot_update(video.link, fresh && video.newFrame);
     if (fresh && video.newFrame)
     {
         if (video.session != previous.session)
             traceEvent("First preview frame delivered to LVGL");
-        waitboot_on_frame();
         image.data = video.newFrame;
         lv_img_set_src(preview, &image);
         static bool firstDelivery = true;
@@ -585,7 +587,7 @@ void camera_ui_update()
         if (!cameraConfig().valid())
             status = "CAMERA CONFIG ERROR";
         else if (!video.session)
-            status = "VIDEO OFFLINE";
+            status = booting ? "" : "VIDEO OFFLINE";
         else if (!fresh)
             status = now - visibleAt >= PreviewTimeoutMs ? "VIDEO HOLD" : "";
         else if (uiTemperature.state == TemperatureState::Frozen)

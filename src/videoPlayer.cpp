@@ -141,7 +141,8 @@ VideoStatus VideoPlayer::poll()
     StorageInfo storage{};
     bool timelineError = false;
     const auto recording = recorder.poll(&stoppingError, &storage, &timelineError);
-    return {session, recording, pixels, frameMs, continuousSinceMs, stoppingError, storage, timelineError};
+    return {session, recording, pixels, frameMs, continuousSinceMs, stoppingError, storage, timelineError,
+            link.load(std::memory_order_relaxed)};
 }
 
 bool VideoPlayer::startRecording(const CaptureTarget &base, bool logTemperature)
@@ -184,8 +185,11 @@ void VideoPlayer::run(const std::string &url)
             traceEvent(cameraReady ? "usb0 configured" : "usb0 unavailable");
         linkReady = cameraReady;
         seenLink |= cameraReady;
+        const auto connecting = cameraReady ? VideoLink::OpeningStream : VideoLink::WaitingForUsb;
+        link.store(connecting, std::memory_order_relaxed);
         if (cameraReady && codec.open(url.c_str(), mode))
         {
+            link.store(VideoLink::StreamOpen, std::memory_order_relaxed);
             startupMark(StartupStage::StreamReady, monotonicMs());
             PreviewBudget budget;
             uint64_t lastLog = monotonicMs();
@@ -317,6 +321,7 @@ void VideoPlayer::run(const std::string &url)
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
+            link.store(connecting, std::memory_order_relaxed);
             session = 0;
             lastDecodedMs = frameMs = continuousSinceMs = pendingSinceUs = 0;
             pending = false;

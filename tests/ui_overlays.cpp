@@ -65,21 +65,43 @@ static void boot()
     assert(lv_obj_get_child_cnt(screen) == children);
     waitboot_scr_load(screen);
     assert(starts == 1 && lv_obj_get_child_cnt(screen) > children);
-    advance(100);
-    waitboot_on_frame();
-    waitboot_on_frame();
+    auto *layer = lv_obj_get_child(screen, -1);
+    auto *bar = lv_obj_get_child(layer, 1);
+    assert(lv_obj_check_type(bar, &lv_bar_class));
+    assert(waitboot_update(VideoLink::WaitingForUsb, false));
+    advance(600);
+    assert(lv_bar_get_value(bar) == 12 && inside(rect(bar)));
+    assert(lv_obj_get_width(bar) == 220);
+    assert(waitboot_update(VideoLink::OpeningStream, false));
+    advance(300);
+    assert(lv_bar_get_value(bar) == 58);
+    advance(8000); // A slow server cannot finish the bar on elapsed time alone.
+    assert(lv_bar_get_value(bar) == 58);
+    assert(waitboot_update(VideoLink::StreamOpen, false));
+    assert(lv_bar_get_value(bar) == 86);
+    assert(waitboot_update(VideoLink::WaitingForUsb, false));
+    assert(lv_bar_get_value(bar) == 12);
+    assert(!waitboot_update(VideoLink::StreamOpen, true));
+    advance(250);
+    assert(lv_bar_get_value(bar) == 100);
+    assert(!waitboot_update(VideoLink::StreamOpen, true));
+    advance(300);
     assert(lv_obj_get_child_cnt(screen) == children);
     auto *later = lv_obj_create(screen);
-    advance(9000); // A cancelled deletion must not fire on a later object.
+    advance(31000); // A cancelled deletion must not fire on a later object.
     assert(lv_obj_is_valid(later));
     lv_obj_del(later);
     assert(waitboot_start_video() && starts == 2);
     waitboot_scr_load(screen);
     advance(600);
     assert(starts == 2 && lv_obj_get_child_cnt(screen) > children);
-    advance(8000);
+    advance(30000);
     assert(lv_obj_get_child_cnt(screen) == children);
-    waitboot_on_frame();
+    assert(!waitboot_update(VideoLink::StreamOpen, true));
+    // A first frame may also arrive before the logo has faded out.
+    waitboot_scr_load(screen);
+    assert(!waitboot_update(VideoLink::StreamOpen, true));
+    advance(550);
     assert(lv_obj_get_child_cnt(screen) == children);
 }
 
